@@ -1,0 +1,125 @@
+import { mergePasses } from "./passes";
+import { utcMsToJulianDate } from "./time";
+import type {
+  FovRequest,
+  ResolvedSession,
+  SatPass,
+  StatusResult,
+  SubmitResult,
+  Target,
+} from "./types";
+
+/** SatChecker samples every second, so long sessions are requested in windows. */
+export const WINDOW_SEC = 1800;
+const CONCURRENCY = 4;
+const POLL_MS = 4000;
+const MAX_POLL_MS = 8 * 60_000;
+
+export interface PredictApi {
+  submit: (args: { data: FovRequest }) => Promise<SubmitResult>;
+  status: (args: { data: { taskId: string; fovRadius: number } }) => Promise<StatusResult>;
+}
+
+export interface Progress {
+  done: number;
+  total: number;
+  label: string;
+}
+
+export class PredictionError extends Error {}
+
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal.aborted) return reject(new PredictionError("Cancelled."));
+    const id = setTimeout(resolve, ms);
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(id);
+        reject(new PredictionError("Cancelled."));
+      },
+      { once: true },
+    );
+  });
+
+/** Live predictions for every target across the whole session. Throws on any failure; never substitutes data. */
+export async function fetchLivePasses(
+  session: ResolvedSession,
+  targets: Target[],
+  api: PredictApi,
+  onProgress: (p: Progress) => void,
+  signal: AbortSignal,
+): Promise<Record<string, SatPass[]>> {
+  const jobs: { target: Target; startMs: number; durationSec: number }[] = [];
+  for (const target of targets) {
+    for (let s = session.sessionStartMs; s < session.sessionEndMs; s += WINDOW_SEC * 1000) {
+      const durationSec = Math.max(
+        60,
+        Math.round(Math.min(WINDOW_SEC * 1000, session.sessionEndMs - s) / 1000),
+      );
+      jobs.push({ target, startMs: s, durationSec });
+    }
+  }
+  const collected: Record<string, SatPass[]> = {};
+  for (const t of targets) collected[t.id] = [];
+  let done = 0;
+  let next = 0;
+  onProgress({ done, total: jobs.length, label: "Sending requests to SatChecker" });
+
+  const runJob = async (job: (typeof jobs)[number]) => {
+    const submitted = await api.submit({
+      data: {
+        latitude: session.latitude,
+        longitude: session.longitude,
+        elevation: session.elevation,
+        startTimeJd: utcMsToJulianDate(job.startMs),
+        durationSec: job.durationSec,
+        ra: job.target.ra,
+        dec: job.target.dec,
+        fovRadius: session.fovRadius,
+        dataSource: session.dataSource,
+      },
+    });
+    if (!submitted.ok) throw new PredictionError(`${job.target.name}: ${submitted.error}`);
+    const started = Date.now();
+    for (;;) {
+      await sleep(POLL_MS, signal);
+      const res = await api.status({
+        data: { taskId: submitted.taskId, fovRadius: session.fovRadius },
+      });
+      if (res.state === "success") {
+        collected[job.target.id]?.push(...res.passes);
+        return;
+      }
+      if (res.state === "failed") throw new PredictionError(`${job.target.name}: ${res.error}`);
+      if (Date.now() - started > MAX_POLL_MS) {
+        throw new PredictionError(
+          `${job.target.name}: SatChecker did not finish the calculation within ${MAX_POLL_MS / 60_000} minutes.`,
+        );
+      }
+    }
+  };
+
+  const worker = async () => {
+    while (next < jobs.length) {
+      const job = jobs[next++];
+      if (!job) return;
+      await runJob(job);
+      done++;
+      onProgress({ done, total: jobs.length, label: `Received predictions for ${job.target.name}` });
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, worker));
+  } catch (err) {
+    next = jobs.length;
+    if (err instanceof PredictionError) throw err;
+    console.error(err);
+    throw new PredictionError("The satellite prediction service could not be reached.");
+  }
+
+  const out: Record<string, SatPass[]> = {};
+  for (const t of targets) out[t.id] = mergePasses(collected[t.id] ?? []);
+  return out;
+}
