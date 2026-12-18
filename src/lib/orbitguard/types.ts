@@ -72,6 +72,20 @@ export interface SatPass {
   angle: number | null;
   epoch: string | null;
   source: string | null;
+  /** True when the live query requested illuminated-only passes or the API reported it; null when unknown/demo. */
+  illuminated?: boolean | null;
+}
+
+export interface DecisionFactor {
+  influenced: boolean;
+  summary: string;
+}
+
+export interface DecisionFactors {
+  crossings: DecisionFactor;
+  altitude: DecisionFactor;
+  duration: DecisionFactor;
+  priority: DecisionFactor;
 }
 
 export interface Candidate {
@@ -130,6 +144,7 @@ export interface PlanResult {
   original: Schedule;
   optimized: Schedule;
   explanations: Record<string, string>;
+  decisionFactors?: Record<string, DecisionFactors>;
   metrics: PlanMetrics;
   slotStepMin: number;
 }

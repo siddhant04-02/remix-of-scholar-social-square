@@ -69,6 +69,7 @@ export function generateDemoPasses(target: Target, session: ResolvedSession): Sa
       angle,
       epoch: null,
       source: "synthetic demo data",
+      illuminated: null,
     });
   }
   passes.sort((a, b) => a.startMs - b.startMs);

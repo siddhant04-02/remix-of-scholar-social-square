@@ -24,9 +24,10 @@ export function assemblePlan(
     minAltitude: session.minAltitude,
     sessionStartMs: session.sessionStartMs,
     sessionEndMs: session.sessionEndMs,
+    bufferMin: session.bufferMin,
   };
   const original = buildOriginalSchedule(targets, candidatesByTarget, ctx);
-  const { schedule: optimized, explanations } = buildOptimizedSchedule(
+  const { schedule: optimized, explanations, decisionFactors } = buildOptimizedSchedule(
     targets,
     candidatesByTarget,
     ctx,
@@ -44,6 +45,7 @@ export function assemblePlan(
     original,
     optimized,
     explanations,
+    decisionFactors,
     metrics: computeMetrics(targets.length, original, optimized),
     slotStepMin: SLOT_STEP_MIN,
   };

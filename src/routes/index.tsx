@@ -74,7 +74,13 @@ function Dashboard() {
   const ping = useServerFn(checkSatChecker);
   const connection = useQuery({
     queryKey: ["satchecker-status"],
-    queryFn: () => ping(),
+    queryFn: async () => {
+      try {
+        return await ping();
+      } catch {
+        return { ok: false, checkedAt: Date.now(), latencyMs: null };
+      }
+    },
     enabled: hydrated,
     staleTime: 60_000,
     retry: false,

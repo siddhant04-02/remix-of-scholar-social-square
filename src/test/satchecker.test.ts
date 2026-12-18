@@ -96,6 +96,41 @@ describe("SatChecker submission", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toMatch(/could not read/);
   });
+
+  it("rejects a malformed task id on submission", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ status: "PENDING", task_id: "../../etc/passwd" }));
+    const result = await submitFovTask(request);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toMatch(/could not read/);
+  });
+
+  it("returns a timeout error without blocking the RPC with internal retries", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const err = new Error("Timed out");
+    err.name = "TimeoutError";
+    fetchMock.mockRejectedValue(err);
+    await expect(submitFovTask(request)).resolves.toEqual({
+      ok: false,
+      error: "SatChecker did not answer in time.",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    warnSpy.mockRestore();
+  });
+
+  it("supports explicit retry when calling getJson directly", async () => {
+    const { getJson } = await import("@/lib/satchecker.server");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const err = new Error("Timed out");
+    err.name = "TimeoutError";
+    fetchMock
+      .mockRejectedValueOnce(err)
+      .mockResolvedValueOnce(jsonResponse({ status: "PENDING", task_id: TASK_ID }));
+    await expect(
+      getJson("https://satchecker.cps.iau.org/test", { retries: 1, retryDelayMs: 0 }),
+    ).resolves.toEqual({ status: 200, body: { status: "PENDING", task_id: TASK_ID } });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    warnSpy.mockRestore();
+  });
 });
 
 describe("SatChecker task results", () => {
@@ -128,6 +163,7 @@ describe("SatChecker task results", () => {
       epoch: "2026-12-08 08:08:29 UTC",
       source: "spacetrack",
       angle: 1.2,
+      illuminated: true,
     });
   });
 
@@ -139,6 +175,7 @@ describe("SatChecker task results", () => {
 
   it.each([
     ["a position with no valid time", successBody({ SAT: { positions: [{ angle: 0.2 }] } })],
+    ["a position with a negative angle", successBody({ SAT: { positions: [{ ...position, angle: -0.5 }] } })],
     ["reported positions missing from the result", successBody({}, 1, 0)],
     ["a satellite count that disagrees with the data", successBody({}, 0, 1)],
   ])("rejects invalid data: %s", async (_label, body) => {
@@ -146,6 +183,12 @@ describe("SatChecker task results", () => {
     const result = await fetchFovTask(TASK_ID, 2);
     expect(result.state).toBe("failed");
     if (result.state === "failed") expect(result.error).toMatch(/invalid satellite prediction data/);
+  });
+
+  it("rejects an invalid task id before making a network request", async () => {
+    const result = await fetchFovTask("not-a-valid-id/../../secret", 2);
+    expect(result).toEqual({ state: "failed", error: "Invalid SatChecker task identifier." });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("keeps pending tasks pending and surfaces failed tasks", async () => {

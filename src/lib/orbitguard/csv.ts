@@ -28,7 +28,7 @@ export function scheduleToCsv(plan: PlanResult, schedule: Schedule, label: strin
       "note",
     ],
   ];
-  const mode = plan.mode === "demo" ? "DEMO (synthetic satellite data)" : "live SatChecker";
+  const mode = plan.mode === "demo" ? "DEMO DATA (synthetic satellite data)" : "live SatChecker";
   for (const b of schedule.blocks) {
     const t = plan.targets.find((x) => x.id === b.targetId);
     if (!t) continue;
@@ -48,7 +48,7 @@ export function scheduleToCsv(plan: PlanResult, schedule: Schedule, label: strin
       b.interference,
       b.minAlt.toFixed(2),
       b.maxAlt.toFixed(2),
-      "",
+      label === "recommended" ? (plan.explanations[t.id] ?? "") : "",
     ]);
   }
   for (const u of schedule.unscheduled) {

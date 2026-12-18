@@ -102,6 +102,7 @@ export interface ScheduleContext {
   minAltitude: number;
   sessionStartMs: number;
   sessionEndMs: number;
+  bufferMin?: number;
 }
 
 /** Step D: targets in the order entered, each at its earliest eligible interval. */
@@ -129,12 +130,19 @@ export function buildOriginalSchedule(
 export interface OptimizedResult {
   schedule: Schedule;
   explanations: Record<string, string>;
+  decisionFactors: Record<string, import("./types").DecisionFactors>;
 }
+
+const ordinal = (n: number) => {
+  const s = ["th", "st", "nd", "rd"];
+  const v = n % 100;
+  return `${n}${s[(v - 20) % 10] ?? s[v] ?? s[0]}`;
+};
 
 /**
  * Step E: greedy heuristic. Targets in priority order (Critical, High, Flexible;
  * entry order within a priority); each takes the eligible interval with the fewest
- * predicted pass events, earliest first on a tie. Not a global optimum.
+ * predicted crossing events, earliest first on a tie. Not a global optimum.
  */
 export function buildOptimizedSchedule(
   targets: Target[],
@@ -149,12 +157,21 @@ export function buildOptimizedSchedule(
   const blocks: Block[] = [];
   const unscheduled: Schedule["unscheduled"] = [];
   const explanations: Record<string, string> = {};
+  const decisionFactors: Record<string, import("./types").DecisionFactors> = {};
   const sessionMin = (ctx.sessionEndMs - ctx.sessionStartMs) / MIN;
+  const bufferNote =
+    ctx.bufferMin && ctx.bufferMin > 0
+      ? ` (including a ${ctx.bufferMin}-minute safety buffer on each side)`
+      : "";
 
-  for (const target of order) {
+  for (let idx = 0; idx < order.length; idx++) {
+    const target = order[idx]!;
+    const rankPos = idx + 1;
     const candidates = candidatesByTarget[target.id] ?? [];
     const visible = candidates.filter((c) => c.visible);
+    const filteredByAlt = candidates.length - visible.length;
     const eligible = visible.filter((c) => !overlaps(c, blocks));
+    const blocked = visible.length - eligible.length;
     let pick: Candidate | undefined;
     for (const c of eligible) {
       if (!pick || c.interference < pick.interference) pick = c;
@@ -163,6 +180,35 @@ export function buildOptimizedSchedule(
       const reason = unscheduledReason(target, candidates, ctx.minAltitude, sessionMin);
       unscheduled.push({ targetId: target.id, reason });
       explanations[target.id] = `Not scheduled. ${reason}`;
+      decisionFactors[target.id] = {
+        crossings: {
+          influenced: false,
+          summary: "Not reached because no eligible interval remained.",
+        },
+        altitude: {
+          influenced: candidates.length > 0 && visible.length === 0,
+          summary:
+            candidates.length === 0
+              ? "Not evaluated because the duration exceeded the session."
+              : visible.length === 0
+                ? `Excluded all ${candidates.length} candidate interval${candidates.length === 1 ? "" : "s"} below ${ctx.minAltitude}°.`
+                : `${visible.length} interval${visible.length === 1 ? "" : "s"} met the ${ctx.minAltitude}° minimum.`,
+        },
+        duration: {
+          influenced: candidates.length === 0 || (visible.length === 0 && candidates.length > 0),
+          summary:
+            candidates.length === 0
+              ? `${target.durationMin} min did not fit in the ${Math.round(sessionMin)}-min session.`
+              : `Requires a continuous ${target.durationMin}-min block.`,
+        },
+        priority: {
+          influenced: blocked > 0,
+          summary:
+            blocked > 0
+              ? `${target.priority} (${ordinal(rankPos)} of ${order.length}): earlier targets occupied all ${visible.length} visible interval${visible.length === 1 ? "" : "s"}.`
+              : `${target.priority} (${ordinal(rankPos)} of ${order.length}).`,
+        },
+      };
       continue;
     }
     blocks.push(toBlock(target, pick, candidates));
@@ -170,22 +216,53 @@ export function buildOptimizedSchedule(
     const lo = Math.min(...counts);
     const hi = Math.max(...counts);
     const ties = eligible.filter((c) => c.interference === pick.interference).length;
-    const blocked = visible.length - eligible.length;
+    const crossingsDiffer = lo !== hi;
+    const crossingsSummary = crossingsDiffer
+      ? `Chose ${pick.interference} predicted crossing${pick.interference === 1 ? "" : "s"} (lowest in range ${lo}–${hi}${ties > 1 ? `, ${ties} tied so earliest selected` : ""}).`
+      : eligible.length === 1
+        ? `Only 1 eligible interval existed (${pick.interference} predicted crossing${pick.interference === 1 ? "" : "s"}).`
+        : `All ${eligible.length} eligible intervals had ${pick.interference} predicted crossing${pick.interference === 1 ? "" : "s"}, so the earliest was chosen.`;
+    const altitudeSummary =
+      filteredByAlt > 0
+        ? `Excluded ${filteredByAlt} of ${candidates.length} interval${candidates.length === 1 ? "" : "s"} below ${ctx.minAltitude}°. Selected window stays at ${pick.minAlt.toFixed(1)}°–${pick.maxAlt.toFixed(1)}°.`
+        : candidates.length === 1
+          ? `The single interval met the ${ctx.minAltitude}° minimum (${pick.minAlt.toFixed(1)}°–${pick.maxAlt.toFixed(1)}° during block).`
+          : `All ${candidates.length} intervals met the ${ctx.minAltitude}° minimum (${pick.minAlt.toFixed(1)}°–${pick.maxAlt.toFixed(1)}° during block).`;
+    const durationSummary = `Fits a continuous ${target.durationMin}-minute block inside the ${Math.round(sessionMin)}-minute session (${candidates.length} candidate start${candidates.length === 1 ? "" : "s"} evaluated).`;
+    const prioritySummary =
+      blocked > 0
+        ? `${target.priority} (${ordinal(rankPos)} of ${order.length}): ${blocked} visible interval${blocked === 1 ? "" : "s"} reserved by higher-priority or earlier targets.`
+        : `${target.priority} (${ordinal(rankPos)} of ${order.length}): no visible intervals were blocked by earlier targets.`;
+
+    decisionFactors[target.id] = {
+      crossings: { influenced: crossingsDiffer, summary: crossingsSummary },
+      altitude: { influenced: filteredByAlt > 0, summary: altitudeSummary },
+      duration: { influenced: true, summary: durationSummary },
+      priority: { influenced: blocked > 0 || order.length > 1, summary: prioritySummary },
+    };
+
     const parts = [
-      `${formatTime(pick.startMs, timezone)}–${formatTime(pick.endMs, timezone)} has ${pick.interference} predicted illuminated satellite pass event${pick.interference === 1 ? "" : "s"}, the lowest count among the ${eligible.length} eligible candidate interval${eligible.length === 1 ? "" : "s"} (counts ranged from ${lo} to ${hi}).`,
-      ties > 1
-        ? `${ties} intervals tied at that count, so the earliest was chosen.`
-        : "No other eligible interval matched that count.",
-      `The target stays between ${pick.minAlt.toFixed(1)}° and ${pick.maxAlt.toFixed(1)}° altitude across the block, above the ${ctx.minAltitude}° minimum.`,
-    ];
-    if (blocked > 0) {
-      parts.push(
-        `${blocked} otherwise visible interval${blocked === 1 ? " was" : "s were"} excluded because ${blocked === 1 ? "it overlaps" : "they overlap"} blocks already given to targets scheduled earlier in priority order.`,
-      );
-    }
+      crossingsDiffer
+        ? `${formatTime(pick.startMs, timezone)}–${formatTime(pick.endMs, timezone)} has ${pick.interference} predicted satellite crossing event${pick.interference === 1 ? "" : "s"}${bufferNote}, the lowest count among the ${eligible.length} eligible candidate interval${eligible.length === 1 ? "" : "s"} (range: ${lo}–${hi}).`
+        : eligible.length === 1
+          ? `${formatTime(pick.startMs, timezone)}–${formatTime(pick.endMs, timezone)} was selected because it was the only eligible interval (${pick.interference} predicted satellite crossing event${pick.interference === 1 ? "" : "s"}${bufferNote}).`
+          : `${formatTime(pick.startMs, timezone)}–${formatTime(pick.endMs, timezone)} was selected because all ${eligible.length} eligible intervals had ${pick.interference} predicted satellite crossing event${pick.interference === 1 ? "" : "s"}${bufferNote}, so the earliest was chosen.`,
+      crossingsDiffer
+        ? ties > 1
+          ? `${ties} eligible intervals tied at that lowest count, so the earliest was chosen.`
+          : "No other eligible interval matched that lowest count."
+        : "",
+      filteredByAlt > 0
+        ? `Target altitude excluded ${filteredByAlt} candidate interval${filteredByAlt === 1 ? "" : "s"} below the ${ctx.minAltitude}° minimum; this window stays between ${pick.minAlt.toFixed(1)}° and ${pick.maxAlt.toFixed(1)}°.`
+        : `Target altitude stayed between ${pick.minAlt.toFixed(1)}° and ${pick.maxAlt.toFixed(1)}° across the block, above the ${ctx.minAltitude}° minimum (no intervals were excluded by altitude).`,
+      `Observation duration (${target.durationMin} min) determined the ${candidates.length} candidate start${candidates.length === 1 ? "" : "s"} that fit inside the ${Math.round(sessionMin)}-minute session.`,
+      blocked > 0
+        ? `Scientific priority (${target.priority}, scheduled ${ordinal(rankPos)} of ${order.length}) mattered because ${blocked} visible interval${blocked === 1 ? " was" : "s were"} already assigned to targets scheduled earlier.`
+        : `Scientific priority (${target.priority}, scheduled ${ordinal(rankPos)} of ${order.length}) gave this target unblocked access to all ${visible.length} visible interval${visible.length === 1 ? "" : "s"}.`,
+    ].filter(Boolean);
     explanations[target.id] = parts.join(" ");
   }
-  return { schedule: finish(blocks, unscheduled), explanations };
+  return { schedule: finish(blocks, unscheduled), explanations, decisionFactors };
 }
 
 /** Step F. No percentage when the original schedule already has zero predicted events. */

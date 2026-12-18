@@ -128,7 +128,7 @@ function Methodology() {
               </li>
               <li>
                 <h3 className="font-semibold text-warning">Demo Mode</h3>
-                <p className="mt-1">Uses generated sample passes named DEMO-SAT-nnn. They are not from any provider and are always labelled DEMO.</p>
+                <p className="mt-1">Uses generated sample passes named DEMO-SAT-nnn. They are not from any provider and are always labelled DEMO DATA.</p>
               </li>
             </ul>
           </Panel>

@@ -11,9 +11,14 @@ import type {
 
 /** SatChecker samples every second, so long sessions are requested in windows. */
 export const WINDOW_SEC = 1800;
-const CONCURRENCY = 4;
+const CONCURRENCY = 2;
 const POLL_MS = 4000;
 const MAX_POLL_MS = 8 * 60_000;
+const MAX_TRANSIENT_POLL_ERRORS = 2;
+
+const isTransientPollError = (message: string) =>
+  message === "SatChecker did not answer in time." ||
+  message === "SatChecker could not be reached.";
 
 export interface PredictApi {
   submit: (args: { data: FovRequest }) => Promise<SubmitResult>;
@@ -73,33 +78,78 @@ export async function fetchLivePasses(
 
   const runJob = async (job: (typeof jobs)[number]) => {
     if (runController.signal.aborted) throw new PredictionError("Cancelled.");
-    onProgress({ done, total: jobs.length, label: `Submitting ${job.target.name} to SatChecker` });
-    const submitted = await api.submit({
-      data: {
-        latitude: session.latitude,
-        longitude: session.longitude,
-        elevation: session.elevation,
-        startTimeJd: utcMsToJulianDate(job.startMs),
-        durationSec: job.durationSec,
-        ra: job.target.ra,
-        dec: job.target.dec,
-        fovRadius: session.fovRadius,
-        dataSource: session.dataSource,
-      },
-    });
-    if (!submitted.ok) throw new PredictionError(`${job.target.name}: ${submitted.error}`);
+    const submitData: FovRequest = {
+      latitude: session.latitude,
+      longitude: session.longitude,
+      elevation: session.elevation,
+      startTimeJd: utcMsToJulianDate(job.startMs),
+      durationSec: job.durationSec,
+      ra: job.target.ra,
+      dec: job.target.dec,
+      fovRadius: session.fovRadius,
+      dataSource: session.dataSource,
+    };
+
+    let submitted: SubmitResult | null = null;
+    for (let attempt = 0; attempt <= 1; attempt++) {
+      onProgress({
+        done,
+        total: jobs.length,
+        label:
+          attempt === 0
+            ? `Submitting ${job.target.name} to SatChecker`
+            : `Retrying ${job.target.name} submission to SatChecker`,
+      });
+      try {
+        submitted = await api.submit({ data: submitData });
+      } catch {
+        submitted = { ok: false, error: "SatChecker could not be reached." };
+      }
+      if (submitted.ok) break;
+      if (isTransientPollError(submitted.error) && attempt < 1) {
+        await sleep(1500, runController.signal);
+        continue;
+      }
+      throw new PredictionError(`${job.target.name}: ${submitted.error}`);
+    }
+    if (!submitted || !submitted.ok) {
+      throw new PredictionError(`${job.target.name}: SatChecker could not be reached.`);
+    }
+
     onProgress({ done, total: jobs.length, label: `Waiting for SatChecker: ${job.target.name}` });
     const started = Date.now();
+    let transientErrors = 0;
     for (;;) {
       await sleep(POLL_MS, runController.signal);
-      const res = await api.status({
-        data: { taskId: submitted.taskId, fovRadius: session.fovRadius },
-      });
+      let res: StatusResult;
+      try {
+        res = await api.status({
+          data: { taskId: submitted.taskId, fovRadius: session.fovRadius },
+        });
+      } catch {
+        res = { state: "failed", error: "SatChecker could not be reached." };
+      }
       if (res.state === "success") {
         collected[job.target.id]?.push(...res.passes);
         return;
       }
-      if (res.state === "failed") throw new PredictionError(`${job.target.name}: ${res.error}`);
+      if (res.state === "failed") {
+        if (
+          isTransientPollError(res.error) &&
+          transientErrors < MAX_TRANSIENT_POLL_ERRORS &&
+          Date.now() - started <= MAX_POLL_MS
+        ) {
+          transientErrors++;
+          onProgress({
+            done,
+            total: jobs.length,
+            label: `SatChecker is slow to respond — retrying: ${job.target.name}`,
+          });
+          continue;
+        }
+        throw new PredictionError(`${job.target.name}: ${res.error}`);
+      }
+      transientErrors = 0;
       if (Date.now() - started > MAX_POLL_MS) {
         throw new PredictionError(
           `${job.target.name}: SatChecker did not finish the calculation within ${MAX_POLL_MS / 60_000} minutes.`,

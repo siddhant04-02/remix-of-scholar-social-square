@@ -96,11 +96,20 @@ describe("pass events", () => {
 });
 
 describe("scheduler", () => {
-  it("picks the interval with the fewest predicted passes", () => {
+  it("picks the interval with the fewest predicted passes and records decision factors", () => {
     const t = target("a", "High");
-    const { schedule } = buildOptimizedSchedule([t], { a: [slot(0, 20, 5), slot(5, 20, 1), slot(10, 20, 3)] }, ctx);
+    const { schedule, explanations, decisionFactors } = buildOptimizedSchedule(
+      [t],
+      { a: [slot(0, 20, 5), slot(5, 20, 1), slot(10, 20, 3)] },
+      ctx,
+    );
     expect(schedule.blocks[0]?.startMs).toBe(T0 + 5 * MIN);
     expect(schedule.totalInterference).toBe(1);
+    expect(decisionFactors["a"]?.crossings.influenced).toBe(true);
+    expect(decisionFactors["a"]?.altitude.influenced).toBe(false);
+    expect(decisionFactors["a"]?.duration.influenced).toBe(true);
+    expect(explanations["a"]).toMatch(/duration \(20 min\)/i);
+    expect(explanations["a"]).toMatch(/Scientific priority \(High/i);
   });
   it("prefers the earlier interval on a tie", () => {
     const t = target("a", "High");
@@ -128,10 +137,16 @@ describe("scheduler", () => {
       }
     }
   });
-  it("ignores intervals below the minimum altitude", () => {
+  it("ignores intervals below the minimum altitude and marks altitude as influential", () => {
     const t = target("a", "High");
-    const { schedule } = buildOptimizedSchedule([t], { a: [slot(0, 20, 0, false), slot(5, 20, 7)] }, ctx);
+    const { schedule, decisionFactors } = buildOptimizedSchedule(
+      [t],
+      { a: [slot(0, 20, 0, false), slot(5, 20, 7)] },
+      ctx,
+    );
     expect(schedule.blocks[0]?.startMs).toBe(T0 + 5 * MIN);
+    expect(decisionFactors["a"]?.altitude.influenced).toBe(true);
+    expect(decisionFactors["a"]?.altitude.summary).toMatch(/Excluded 1 of 2/);
   });
   it("reports why a target could not be scheduled", () => {
     const ts = [target("a", "Critical"), target("b", "High"), target("low", "High")];
@@ -216,15 +231,24 @@ describe("demo mode", () => {
     dataSource: "any",
   };
   const andromeda: Target = { id: "m31", name: "Andromeda Galaxy", ra: 10.6847, dec: 41.2688, durationMin: 20, priority: "Critical" };
-  it("only uses synthetic identifiers and no orbital epoch", () => {
+  it("only uses synthetic identifiers, no orbital epoch, and null illumination", () => {
     const passes: SatPass[] = generateDemoPasses(andromeda, session);
     expect(passes.length).toBeGreaterThan(5);
-    expect(passes.every((p) => /^DEMO-SAT-\d{3}$/.test(p.name) && p.noradId === null && p.epoch === null)).toBe(true);
+    expect(
+      passes.every(
+        (p) =>
+          /^DEMO-SAT-\d{3}$/.test(p.name) &&
+          p.noradId === null &&
+          p.epoch === null &&
+          p.illuminated === null,
+      ),
+    ).toBe(true);
   });
-  it("builds a full plan in which the recommendation is never worse than the original for one target", () => {
+  it("builds a full plan with decision factors in which the recommendation is never worse than the original for one target", () => {
     const plan = assemblePlan(session, [andromeda], { m31: generateDemoPasses(andromeda, session) }, "demo", T0);
     expect(plan.mode).toBe("demo");
     expect(plan.optimized.blocks).toHaveLength(1);
     expect(plan.metrics.optimizedEvents).toBeLessThanOrEqual(plan.metrics.originalEvents);
+    expect(plan.decisionFactors?.["m31"]).toBeDefined();
   });
 });

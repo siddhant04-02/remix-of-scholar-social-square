@@ -3,7 +3,13 @@ import { parseUtcString } from "./orbitguard/time";
 import type { FovRequest, SatPass, StatusResult, SubmitResult } from "./orbitguard/types";
 
 const BASE = "https://satchecker.cps.iau.org";
-const REQUEST_TIMEOUT_MS = 25_000;
+// Keep each server-function RPC comfortably above SatChecker's ~27s payload time
+// and below reverse-proxy idle cutoffs (retries happen in separate client RPC calls).
+const REQUEST_TIMEOUT_MS = 35_000;
+const TASK_ID_RE = /^[0-9a-fA-F-]{8,64}$/;
+
+const RETRY_DELAY_MS = 1_000;
+const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -19,28 +25,52 @@ function describe(body: unknown, status: number): string {
   return `SatChecker answered with status ${status}.`;
 }
 
-async function getJson(url: string): Promise<{ status: number; body: unknown } | { error: string }> {
-  try {
-    const res = await fetch(url, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    let body: unknown = null;
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export async function getJson(
+  url: string,
+  options: { retries?: number; retryDelayMs?: number } = {},
+): Promise<{ status: number; body: unknown } | { error: string }> {
+  const retries = options.retries ?? 0;
+  const retryDelayMs = options.retryDelayMs ?? RETRY_DELAY_MS;
+  let lastError = "SatChecker could not be reached.";
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      body = await res.json();
-    } catch {
-      body = null;
-    }
-    return { status: res.status, body };
-  } catch (err) {
-    console.error("SatChecker request failed", err);
-    const timedOut = err instanceof Error && err.name === "TimeoutError";
-    return {
-      error: timedOut
+      const res = await fetch(url, {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      let body: unknown = null;
+      try {
+        body = await res.json();
+      } catch {
+        body = null;
+      }
+      if (RETRYABLE_STATUSES.has(res.status) && attempt < retries) {
+        console.warn(`SatChecker returned HTTP ${res.status}; retrying (${attempt + 1}/${retries})`);
+        if (retryDelayMs > 0) await delay(retryDelayMs * (attempt + 1));
+        continue;
+      }
+      return { status: res.status, body };
+    } catch (err) {
+      const timedOut =
+        err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      lastError = timedOut
         ? "SatChecker did not answer in time."
-        : "SatChecker could not be reached.",
-    };
+        : "SatChecker could not be reached.";
+      console.warn(
+        `SatChecker request ${timedOut ? "timed out" : "failed"} (attempt ${attempt + 1}/${retries + 1}):`,
+        err instanceof Error ? err.message : String(err),
+      );
+      if (attempt < retries) {
+        if (retryDelayMs > 0) await delay(retryDelayMs * (attempt + 1));
+        continue;
+      }
+    }
   }
+
+  return { error: lastError };
 }
 
 export async function submitFovTask(p: FovRequest): Promise<SubmitResult> {
@@ -63,7 +93,7 @@ export async function submitFovTask(p: FovRequest): Promise<SubmitResult> {
   const r = await getJson(`${BASE}/fov/satellite-passes/?${q.toString()}`);
   if ("error" in r) return { ok: false, error: r.error };
   if (r.status < 200 || r.status >= 300) return { ok: false, error: describe(r.body, r.status) };
-  if (isObj(r.body) && typeof r.body["task_id"] === "string") {
+  if (isObj(r.body) && typeof r.body["task_id"] === "string" && TASK_ID_RE.test(r.body["task_id"])) {
     return { ok: true, taskId: r.body["task_id"] };
   }
   return { ok: false, error: "SatChecker returned a response OrbitGuard could not read." };
@@ -95,8 +125,8 @@ function parseSatellites(data: unknown, fovRadius: number): { passes: SatPass[];
         (when ? parseUtcString(when) : null) ??
         (jd !== null ? Math.round((jd - 2_440_587.5) * 86_400_000) : null);
       const angle = numOrNull(pos["angle"]);
-      // A sample without a valid time or angular separation cannot be used safely.
-      if (timeMs === null || angle === null) return null;
+      // A sample without a valid time or non-negative angular separation cannot be used safely.
+      if (timeMs === null || angle === null || angle < 0) return null;
       // SatChecker pads the search cone; keep only samples inside the requested radius.
       if (angle > fovRadius) continue;
       used = true;
@@ -112,6 +142,8 @@ function parseSatellites(data: unknown, fovRadius: number): { passes: SatPass[];
         angle,
         epoch: strOrNull(pos["orbital_data_epoch"]) ?? strOrNull(orbital["epoch"]),
         source: strOrNull(orbital["source"]) ?? strOrNull(pos["orbital_data_source"]),
+        // Live requests pass illuminated_only=true to SatChecker; use explicit boolean when present.
+        illuminated: typeof pos["illuminated"] === "boolean" ? pos["illuminated"] : true,
       });
     }
     if (used) sats++;
@@ -121,7 +153,10 @@ function parseSatellites(data: unknown, fovRadius: number): { passes: SatPass[];
 }
 
 export async function fetchFovTask(taskId: string, fovRadius: number): Promise<StatusResult> {
-  const r = await getJson(`${BASE}/fov/task-status/${taskId}`);
+  if (!TASK_ID_RE.test(taskId)) {
+    return { state: "failed", error: "Invalid SatChecker task identifier." };
+  }
+  const r = await getJson(`${BASE}/fov/task-status/${encodeURIComponent(taskId)}`);
   if ("error" in r) return { state: "failed", error: r.error };
   if (r.status < 200 || r.status >= 300) return { state: "failed", error: describe(r.body, r.status) };
   if (!isObj(r.body)) {

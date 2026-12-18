@@ -12,6 +12,7 @@ export interface PositionSample {
   angle: number | null;
   epoch: string | null;
   source: string | null;
+  illuminated?: boolean | null;
 }
 
 /** Samples of one satellite further apart than this start a new pass event. */
@@ -58,6 +59,7 @@ export function groupSamplesIntoPasses(samples: PositionSample[], gapMs = PASS_G
         angle: closest.angle,
         epoch: closest.epoch,
         source: closest.source,
+        illuminated: closest.illuminated ?? null,
       });
       run = [];
     };
@@ -84,6 +86,8 @@ export function mergePasses(passes: SatPass[], gapMs = PASS_GAP_MS): SatPass[] {
       const merged: SatPass = closer
         ? { ...p, startMs: prev.startMs, endMs: Math.max(prev.endMs, p.endMs) }
         : { ...prev, endMs: Math.max(prev.endMs, p.endMs) };
+      merged.illuminated =
+        merged.illuminated ?? prev.illuminated ?? p.illuminated ?? null;
       merged.sampleCount = prev.sampleCount + p.sampleCount;
       out[out.indexOf(prev)] = merged;
       open.set(key, merged);

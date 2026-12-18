@@ -101,6 +101,50 @@ describe("live prediction orchestration", () => {
     await assertion;
   });
 
+  it("retries transient poll timeouts and returns API passes when polling recovers", async () => {
+    const submit = vi.fn<PredictApi["submit"]>().mockResolvedValue({ ok: true, taskId: "acee1417-2d11-4101-bdda-e3c21f091c3d" });
+    const status = vi
+      .fn<PredictApi["status"]>()
+      .mockResolvedValueOnce({ state: "failed", error: "SatChecker did not answer in time." })
+      .mockResolvedValueOnce({ state: "success", passes: [pass], totalSatellites: 1, sampleCount: 9, retrievedAt: T0 });
+    const progress: Progress[] = [];
+
+    const promise = fetchLivePasses(session, [target], { submit, status }, (p) => progress.push(p), new AbortController().signal);
+    await vi.runAllTimersAsync();
+    await expect(promise).resolves.toEqual({ m31: [pass] });
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(progress.map((p) => p.label)).toContain("SatChecker is slow to respond — retrying: Andromeda Galaxy");
+  });
+
+  it("fails cleanly if poll timeouts persist beyond the retry limit", async () => {
+    const submit = vi.fn<PredictApi["submit"]>().mockResolvedValue({ ok: true, taskId: "acee1417-2d11-4101-bdda-e3c21f091c3d" });
+    const status = vi.fn<PredictApi["status"]>().mockResolvedValue({ state: "failed", error: "SatChecker did not answer in time." });
+    const promise = fetchLivePasses(session, [target], { submit, status }, () => {}, new AbortController().signal);
+    const assertion = expect(promise).rejects.toThrow("Andromeda Galaxy: SatChecker did not answer in time.");
+    await vi.runAllTimersAsync();
+    await assertion;
+    expect(status).toHaveBeenCalledTimes(3);
+  });
+
+  it("retries transient fetch exceptions on submit and status calls", async () => {
+    const submit = vi
+      .fn<PredictApi["submit"]>()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce({ ok: true, taskId: "acee1417-2d11-4101-bdda-e3c21f091c3d" });
+    const status = vi
+      .fn<PredictApi["status"]>()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce({ state: "success", passes: [pass], totalSatellites: 1, sampleCount: 9, retrievedAt: T0 });
+    const progress: Progress[] = [];
+
+    const promise = fetchLivePasses(session, [target], { submit, status }, (p) => progress.push(p), new AbortController().signal);
+    await vi.runAllTimersAsync();
+    await expect(promise).resolves.toEqual({ m31: [pass] });
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(progress.map((p) => p.label)).toContain("Retrying Andromeda Galaxy submission to SatChecker");
+  });
+
   it("times out instead of polling forever", async () => {
     const submit = vi.fn<PredictApi["submit"]>().mockResolvedValue({ ok: true, taskId: "acee1417-2d11-4101-bdda-e3c21f091c3d" });
     const status = vi.fn<PredictApi["status"]>().mockResolvedValue({ state: "pending" });
