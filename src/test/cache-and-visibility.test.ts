@@ -1,0 +1,188 @@
+import { beforeEach, describe, expect, it } from "vitest";
+
+import {
+  _clearMemorySnapshotCacheForTests,
+  getSessionSnapshots,
+  getTargetSnapshot,
+  saveTargetSnapshot,
+  SNAPSHOT_TTL_MS,
+} from "@/lib/orbitguard/cache";
+import { generateDemoPasses } from "@/lib/orbitguard/demo";
+import { assemblePlan } from "@/lib/orbitguard/plan";
+import { buildCandidates } from "@/lib/orbitguard/scheduler";
+import type { ResolvedSession, SatPass, Target } from "@/lib/orbitguard/types";
+import { createAltitudeCache, targetAltitude } from "@/lib/orbitguard/visibility";
+
+const T0 = Date.UTC(2026, 11, 9, 13, 0);
+const MIN = 60_000;
+
+const session: ResolvedSession = {
+  observatoryName: "Hanle",
+  telescopeName: "Test 0.5m",
+  latitude: 32.7794,
+  longitude: 78.9642,
+  elevation: 4500,
+  timezone: "Asia/Kolkata",
+  date: "2026-12-09",
+  sessionStartMs: T0,
+  sessionEndMs: T0 + 120 * MIN,
+  minAltitude: 30,
+  fovRadius: 1,
+  bufferMin: 0,
+  dataSource: "any",
+};
+
+const target: Target = {
+  id: "m31",
+  name: "Andromeda Galaxy",
+  ra: 10.6847,
+  dec: 41.2688,
+  durationMin: 20,
+  priority: "Critical",
+};
+
+const realPass: SatPass = {
+  noradId: 42200,
+  name: "COSMOS 1275 DEB",
+  startMs: T0 + 10 * MIN,
+  endMs: T0 + 10 * MIN + 8000,
+  sampleCount: 9,
+  closestMs: T0 + 10 * MIN + 4000,
+  ra: 10.96,
+  dec: 39.07,
+  altitude: 75.9,
+  azimuth: 58.3,
+  rangeKm: 837,
+  angle: 0.8,
+  epoch: "2026-12-08 08:08:29 UTC",
+  source: "spacetrack",
+  illuminated: true,
+};
+
+beforeEach(() => {
+  _clearMemorySnapshotCacheForTests();
+});
+
+describe("prediction snapshot cache", () => {
+  it("stores genuine live snapshots and matches only exact query parameters", async () => {
+    const saved = await saveTargetSnapshot({
+      mode: "live",
+      session,
+      target,
+      passes: [realPass],
+      totalSatellites: 1,
+      sampleCount: 9,
+      retrievedAt: T0,
+      apiVersion: "1.9.1",
+      providerSource: "IAU CPS SatChecker",
+    });
+    expect(saved).toBe(true);
+
+    const hit = await getTargetSnapshot(session, target, T0 + 60_000);
+    expect(hit).not.toBeNull();
+    expect(hit?.apiVersion).toBe("1.9.1");
+    expect(hit?.epochs).toEqual(["2026-12-08 08:08:29 UTC"]);
+    expect(hit?.passes).toHaveLength(1);
+
+    // Parameter mismatches must miss the cache.
+    expect(await getTargetSnapshot({ ...session, fovRadius: 1.5 }, target, T0 + 60_000)).toBeNull();
+    expect(await getTargetSnapshot({ ...session, latitude: 33.0 }, target, T0 + 60_000)).toBeNull();
+    expect(await getTargetSnapshot({ ...session, dataSource: "celestrak" }, target, T0 + 60_000)).toBeNull();
+    expect(await getTargetSnapshot({ ...session, sessionEndMs: session.sessionEndMs + MIN }, target, T0 + 60_000)).toBeNull();
+    expect(await getTargetSnapshot(session, { ...target, ra: 11.0 }, T0 + 60_000)).toBeNull();
+  });
+
+  it("expires snapshots after the 30-minute freshness window", async () => {
+    await saveTargetSnapshot({
+      mode: "live",
+      session,
+      target,
+      passes: [realPass],
+      totalSatellites: 1,
+      sampleCount: 9,
+      retrievedAt: T0,
+    });
+    expect(await getTargetSnapshot(session, target, T0 + SNAPSHOT_TTL_MS - 1)).not.toBeNull();
+    expect(await getTargetSnapshot(session, target, T0 + SNAPSHOT_TTL_MS)).toBeNull();
+  });
+
+  it("rejects Demo Mode and synthetic passes from entering the snapshot cache", async () => {
+    const demoRejected = await saveTargetSnapshot({
+      mode: "demo",
+      session,
+      target,
+      passes: [realPass],
+      totalSatellites: 1,
+      sampleCount: 1,
+      retrievedAt: T0,
+    });
+    expect(demoRejected).toBe(false);
+
+    const syntheticPasses = generateDemoPasses(target, session);
+    const syntheticRejected = await saveTargetSnapshot({
+      mode: "live",
+      session,
+      target,
+      passes: syntheticPasses,
+      totalSatellites: syntheticPasses.length,
+      sampleCount: syntheticPasses.length,
+      retrievedAt: T0,
+    });
+    expect(syntheticRejected).toBe(false);
+
+    const summary = await getSessionSnapshots(session, [target], T0 + 1000);
+    expect(summary.matchedTargets).toBe(0);
+    expect(summary.complete).toBe(false);
+  });
+});
+
+describe("astronomy memoisation", () => {
+  it("produces identical altitude values while reusing cached calculations across overlapping windows", () => {
+    const cache = createAltitudeCache(session);
+    const cachedCandidates = buildCandidates(target, [realPass], {
+      sessionStartMs: session.sessionStartMs,
+      sessionEndMs: session.sessionEndMs,
+      minAltitude: session.minAltitude,
+      bufferMin: session.bufferMin,
+      altitudeAt: (ms) => cache.altitudeAt(target.ra, target.dec, ms),
+    });
+    const uncachedCandidates = buildCandidates(target, [realPass], {
+      sessionStartMs: session.sessionStartMs,
+      sessionEndMs: session.sessionEndMs,
+      minAltitude: session.minAltitude,
+      bufferMin: session.bufferMin,
+      altitudeAt: (ms) => targetAltitude(target.ra, target.dec, session, ms),
+    });
+
+    expect(cachedCandidates).toEqual(uncachedCandidates);
+    const stats = cache.stats();
+    expect(stats.misses).toBe(121);
+    expect(stats.hits).toBeGreaterThan(stats.misses);
+  });
+
+  it("preserves non-overlapping blocks and fair comparison in assemblePlan", () => {
+    const targets: Target[] = [
+      { id: "a", name: "A", ra: 10.6847, dec: 41.2688, durationMin: 20, priority: "Critical" },
+      { id: "b", name: "B", ra: 56.75, dec: 24.1167, durationMin: 20, priority: "High" },
+      { id: "c", name: "C", ra: 83.8221, dec: -5.3911, durationMin: 20, priority: "Flexible" },
+    ];
+    const passesByTarget = {
+      a: [realPass],
+      b: [{ ...realPass, startMs: T0 + 30 * MIN, endMs: T0 + 30 * MIN + 5000 }],
+      c: [],
+    };
+    const plan = assemblePlan(session, targets, passesByTarget, "live", T0, {
+      dataOrigin: "snapshot",
+      isPartial: false,
+      apiVersion: "1.9.1",
+    });
+    expect(plan.dataOrigin).toBe("snapshot");
+    expect(plan.isPartial).toBe(false);
+    expect(plan.apiVersion).toBe("1.9.1");
+    for (const sched of [plan.original, plan.optimized]) {
+      for (let i = 1; i < sched.blocks.length; i++) {
+        expect(sched.blocks[i]!.startMs).toBeGreaterThanOrEqual(sched.blocks[i - 1]!.endMs);
+      }
+    }
+  });
+});

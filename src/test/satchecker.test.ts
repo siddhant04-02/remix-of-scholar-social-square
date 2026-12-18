@@ -195,8 +195,78 @@ describe("SatChecker task results", () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ status: "PENDING" }))
       .mockResolvedValueOnce(jsonResponse({ status: "FAILURE", message: "Orbital propagation failed" }, 200));
-    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({ state: "pending" });
-    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({ state: "failed", error: "Orbital propagation failed" });
+    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({
+      state: "pending",
+      upstreamStatus: "PENDING",
+      progressPct: null,
+      message: null,
+    });
+    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({
+      state: "failed",
+      upstreamStatus: "FAILURE",
+      error: "Orbital propagation failed",
+    });
+  });
+
+  it("handles PROGRESS state and extracts percentage from progress or meta fields", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ status: "PROGRESS", progress: 0.45 }))
+      .mockResolvedValueOnce(jsonResponse({ task_status: "PROGRESS", meta: { current: 3, total: 4, status: "Propagating" } }));
+    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({
+      state: "pending",
+      upstreamStatus: "PROGRESS",
+      progressPct: 45,
+      message: null,
+    });
+    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({
+      state: "pending",
+      upstreamStatus: "PROGRESS",
+      progressPct: 75,
+      message: "Propagating",
+    });
+  });
+
+  it("supports result wrapper, array-wrapped satellites, and captures API version metadata", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          status: "SUCCESS",
+          source: "IAU CPS SatChecker",
+          version: "1.9.1",
+          result: [
+            {
+              name: "STARLINK-1001",
+              norad_id: 44713,
+              orbital_data: { epoch: "2026-12-08 08:08:29 UTC", source: "celestrak" },
+              positions: [position],
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ status: "SUCCESS", result: [] }));
+
+    const r1 = await fetchFovTask(TASK_ID, 2);
+    expect(r1.state).toBe("success");
+    if (r1.state === "success") {
+      expect(r1.apiVersion).toBe("1.9.1");
+      expect(r1.providerSource).toBe("IAU CPS SatChecker");
+      expect(r1.totalSatellites).toBe(1);
+      expect(r1.passes[0]?.noradId).toBe(44713);
+    }
+
+    const r2 = await fetchFovTask(TASK_ID, 2);
+    expect(r2).toMatchObject({ state: "success", passes: [], totalSatellites: 0, sampleCount: 0 });
+  });
+
+  it.each([
+    ["missing data/result payload", { status: "SUCCESS" }],
+    ["unrecognised object wrapper", { status: "SUCCESS", data: { unrelated: true } }],
+    ["malformed array item", { status: "SUCCESS", data: [{ bad: true }] }],
+  ])("rejects malformed SUCCESS payloads: %s", async (_label, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(body));
+    const result = await fetchFovTask(TASK_ID, 2);
+    expect(result.state).toBe("failed");
+    if (result.state === "failed") expect(result.error).toMatch(/invalid satellite prediction data/);
   });
 
   it("gives a helpful error for an unknown task state", async () => {

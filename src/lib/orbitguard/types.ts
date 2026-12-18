@@ -132,10 +132,17 @@ export interface PlanMetrics {
   reductionPct: number | null;
 }
 
+export type PlanDataOrigin = "live" | "snapshot" | "demo";
+
 export interface PlanResult {
   id: string;
   createdAt: number;
   mode: Mode;
+  dataOrigin?: PlanDataOrigin;
+  isPartial?: boolean;
+  missingTargetIds?: string[];
+  apiVersion?: string | null;
+  providerSource?: string | null;
   session: ResolvedSession;
   targets: Target[];
   passesByTarget: Record<string, SatPass[]>;
@@ -164,13 +171,20 @@ export interface FovRequest {
 export type SubmitResult = { ok: true; taskId: string } | { ok: false; error: string };
 
 export type StatusResult =
-  | { state: "pending" }
-  | { state: "failed"; error: string }
+  | {
+      state: "pending";
+      upstreamStatus?: string;
+      progressPct?: number | null;
+      message?: string | null;
+    }
+  | { state: "failed"; error: string; upstreamStatus?: string }
   | {
       state: "success";
       passes: SatPass[];
       totalSatellites: number;
       sampleCount: number;
       retrievedAt: number;
+      apiVersion?: string | null;
+      providerSource?: string | null;
     };
 

@@ -4,18 +4,22 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  Check,
+  Database,
   FlaskConical,
   Loader2,
   MapPin,
   Pencil,
   Plus,
+  RefreshCw,
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 
 import { DemoBadge } from "@/components/orbitguard/AppShell";
+import { CoordinateReticle, FovSchematic, SurveyPlateBackdrop } from "@/components/orbitguard/ObservatoryVisual";
 import { useOrbitGuard } from "@/components/orbitguard/store";
 import { EmptyState, PageHeader, Panel, PriorityBadge } from "@/components/orbitguard/ui";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -35,10 +39,21 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  getSessionSnapshots,
+  saveTargetSnapshot,
+  type SessionSnapshotSummary,
+} from "@/lib/orbitguard/cache";
 import { generateDemoPasses } from "@/lib/orbitguard/demo";
 import { assemblePlan } from "@/lib/orbitguard/plan";
-import { fetchLivePasses, PredictionError, type Progress as RunProgress } from "@/lib/orbitguard/predict";
-import { formatUtc, utcMsToJulianDate } from "@/lib/orbitguard/time";
+import {
+  fetchLivePredictions,
+  GLOBAL_DEADLINE_MS,
+  type LiveFetchOutcome,
+  type Progress as RunProgress,
+  type TargetRunState,
+} from "@/lib/orbitguard/predict";
+import { formatDateTime, formatUtc, utcMsToJulianDate } from "@/lib/orbitguard/time";
 import { PRIORITIES, type DataSource, type Priority, type SatPass, type Target } from "@/lib/orbitguard/types";
 import {
   resolveInputs,
@@ -47,6 +62,7 @@ import {
   type TargetDraft,
 } from "@/lib/orbitguard/validation";
 import { getSatelliteTask, submitSatelliteTask } from "@/lib/satchecker.functions";
+import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/planner")({
   head: () => ({
@@ -70,10 +86,10 @@ export const Route = createFileRoute("/planner")({
 });
 
 const STEPS = [
-  { id: "observatory", label: "Observatory", fields: ["latitude", "longitude", "elevation", "timezone"] },
-  { id: "session", label: "Session", fields: ["date", "startTime", "endTime", "minAltitude"] },
-  { id: "telescope", label: "Telescope", fields: ["fovRadius", "bufferMin"] },
-  { id: "targets", label: "Targets", fields: ["targets"] },
+  { id: "observatory", num: "01", label: "Observatory", fields: ["latitude", "longitude", "elevation", "timezone"] },
+  { id: "session", num: "02", label: "Session", fields: ["date", "startTime", "endTime"] },
+  { id: "telescope", num: "03", label: "Telescope", fields: ["fovRadius", "minAltitude", "bufferMin"] },
+  { id: "targets", num: "04", label: "Targets", fields: ["targets"] },
 ] as const;
 type StepId = (typeof STEPS)[number]["id"];
 
@@ -99,6 +115,33 @@ const EXAMPLE_TARGETS: Omit<Target, "id">[] = [
 const EMPTY_DRAFT: TargetDraft = { name: "", ra: "", dec: "", durationMin: "20", priority: "High" };
 const newId = () => `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+function formatDurationMin(totalMin: number): string {
+  const h = Math.floor(totalMin / 60);
+  const m = Math.round(totalMin % 60);
+  if (h === 0) return `${m} min`;
+  if (m === 0) return `${h} hr`;
+  return `${h} hr ${m} min`;
+}
+
+function targetStateStyle(state: TargetRunState): { text: string; tone: string } {
+  switch (state) {
+    case "completed":
+      return { text: "Completed", tone: "text-success" };
+    case "failed":
+      return { text: "Failed", tone: "text-destructive" };
+    case "timed_out":
+      return { text: "Timed out", tone: "text-destructive" };
+    case "cancelled":
+      return { text: "Cancelled", tone: "text-muted-foreground" };
+    case "polling":
+      return { text: "Processing", tone: "text-primary" };
+    case "submitting":
+      return { text: "Submitting", tone: "text-primary" };
+    default:
+      return { text: "Waiting", tone: "text-warning" };
+  }
+}
+
 function Field({
   label,
   hint,
@@ -115,12 +158,12 @@ function Field({
   const id = useId();
   return (
     <div className="space-y-1.5">
-      <Label htmlFor={id} className="text-sm text-foreground">
+      <Label htmlFor={id} className="text-xs font-medium text-foreground">
         {label}
         {optional && <span className="ml-1.5 font-normal text-muted-foreground">(optional)</span>}
       </Label>
       {children({ id, "aria-invalid": Boolean(error), "aria-describedby": `${id}-msg` })}
-      <p id={`${id}-msg`} className={error ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
+      <p id={`${id}-msg`} className={error ? "text-[11px] text-destructive" : "text-[11px] text-muted-foreground"}>
         {error ?? hint ?? "\u00a0"}
       </p>
     </div>
@@ -142,9 +185,26 @@ function Planner() {
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<RunProgress | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+  const [partialOutcome, setPartialOutcome] = useState<LiveFetchOutcome | null>(null);
+  const [snapshotSummary, setSnapshotSummary] = useState<SessionSnapshotSummary | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => () => abortRef.current?.abort(), []);
+
+  const resolvedPreview = useMemo(() => resolveInputs(inputs), [inputs]);
+
+  const checkSnapshot = useCallback(async () => {
+    if (!hydrated || mode !== "live" || !resolvedPreview.session) {
+      setSnapshotSummary(null);
+      return;
+    }
+    const summary = await getSessionSnapshots(resolvedPreview.session, inputs.targets);
+    setSnapshotSummary(summary);
+  }, [hydrated, mode, resolvedPreview.session, inputs.targets]);
+
+  useEffect(() => {
+    void checkSnapshot();
+  }, [checkSnapshot]);
 
   const stepIndex = STEPS.findIndex((s) => s.id === step);
   const set = (patch: Parameters<typeof setInputs>[0]) => {
@@ -152,6 +212,7 @@ function Planner() {
     const cleared = { ...errors };
     for (const k of Object.keys(patch)) delete cleared[k];
     setErrors(cleared);
+    setPartialOutcome(null);
   };
   const stepHasError = (s: (typeof STEPS)[number]) => s.fields.some((f) => errors[f]);
 
@@ -213,43 +274,89 @@ function Planner() {
     toast.success("Example observatory filled in");
   };
 
-  const generate = async () => {
+  const validateSession = () => {
     const { errors: found, session } = resolveInputs(inputs);
     setErrors(found);
     setRunError(null);
     if (!session) {
       const first = STEPS.find((s) => s.fields.some((f) => found[f]));
       if (first) setStep(first.id);
-      toast.error("Please fix the highlighted fields before generating a plan");
-      return;
+      toast.error("Please fix the highlighted fields first");
+      return null;
     }
-    const targets = inputs.targets;
+    return session;
+  };
+
+  /** Refreshes real satellite predictions from IAU CPS SatChecker and saves exact-match snapshots. */
+  const refreshSatelliteData = async (onlyTargetIds?: string[]) => {
+    const session = validateSession();
+    if (!session) return;
+    const targetsToFetch = onlyTargetIds
+      ? inputs.targets.filter((t) => onlyTargetIds.includes(t.id))
+      : inputs.targets;
+    if (targetsToFetch.length === 0) return;
+
     setRunning(true);
+    setPartialOutcome(null);
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      let passes: Record<string, SatPass[]>;
-      if (mode === "demo") {
-        setProgress({ done: 0, total: targets.length, label: "Generating synthetic demo passes" });
-        passes = {};
-        for (const t of targets) passes[t.id] = generateDemoPasses(t, session);
-      } else {
-        passes = await fetchLivePasses(session, targets, { submit, status }, setProgress, controller.signal);
+      const outcome = await fetchLivePredictions(
+        session,
+        targetsToFetch,
+        { submit, status },
+        setProgress,
+        controller.signal,
+        { deadlineMs: GLOBAL_DEADLINE_MS },
+      );
+
+      for (const targetId of outcome.completedTargetIds) {
+        const t = inputs.targets.find((x) => x.id === targetId);
+        const passes = outcome.passesByTarget[targetId];
+        const meta = outcome.metaByTarget[targetId];
+        if (!t || !passes || !meta) continue;
+        await saveTargetSnapshot({
+          mode: "live",
+          session,
+          target: t,
+          passes,
+          totalSatellites: meta.totalSatellites,
+          sampleCount: meta.sampleCount,
+          retrievedAt: meta.retrievedAt,
+          apiVersion: meta.apiVersion,
+          providerSource: meta.providerSource,
+        });
       }
-      setProgress((p) => (p ? { ...p, done: p.total, label: "Building schedules" } : p));
-      const plan = assemblePlan(session, targets, passes, mode, Date.now());
-      setPlan(plan);
-      toast.success(mode === "demo" ? "Demo plan ready" : "Observation plan ready");
-      await navigate({ to: "/results" });
-    } catch (err) {
-      if (controller.signal.aborted) {
-        toast.info("Plan generation cancelled");
-      } else {
+
+      const updatedSummary = await getSessionSnapshots(session, inputs.targets);
+      setSnapshotSummary(updatedSummary);
+
+      if (outcome.cancelled) {
+        toast.info("Satellite data refresh cancelled");
+        return;
+      }
+
+      if (outcome.failedTargets.length > 0) {
+        setPartialOutcome(outcome);
+        const first = outcome.failedTargets[0]!;
         setRunError(
-          err instanceof PredictionError
-            ? err.message
-            : "Something went wrong while building the plan. Please try again.",
+          outcome.timedOut
+            ? `Shared ${Math.round(GLOBAL_DEADLINE_MS / 1000)}s deadline reached. ${updatedSummary.matchedTargets} of ${inputs.targets.length} targets have real SatChecker data cached.`
+            : outcome.failedTargets.length === 1
+              ? `${first.targetName}: ${first.error}`
+              : `${outcome.failedTargets.length} targets failed (${first.targetName}: ${first.error})`,
         );
+        return;
+      }
+
+      toast.success(
+        `Satellite snapshot updated for ${inputs.targets.length} target${inputs.targets.length === 1 ? "" : "s"} (${(outcome.elapsedMs / 1000).toFixed(1)}s)`,
+      );
+    } catch {
+      if (controller.signal.aborted) {
+        toast.info("Satellite data refresh cancelled");
+      } else {
+        setRunError("Something went wrong while retrieving satellite predictions. Please try again.");
       }
     } finally {
       setRunning(false);
@@ -258,203 +365,425 @@ function Planner() {
     }
   };
 
-  const preview = resolveInputs({ ...inputs, targets: inputs.targets.length ? inputs.targets : [] }).session;
+  /** Runs local astronomy and scheduling calculations from an exact-match real snapshot (or Demo Mode). */
+  const generateNightPlan = async (allowPartial = false) => {
+    const session = validateSession();
+    if (!session) return;
+    const targets = inputs.targets;
+
+    if (mode === "demo") {
+      setRunning(true);
+      try {
+        const passes: Record<string, SatPass[]> = {};
+        for (const t of targets) passes[t.id] = generateDemoPasses(t, session);
+        const plan = assemblePlan(session, targets, passes, "demo", Date.now(), {
+          dataOrigin: "demo",
+          isPartial: false,
+        });
+        setPlan(plan);
+        toast.success("Demo plan ready");
+        await navigate({ to: "/results" });
+      } finally {
+        setRunning(false);
+      }
+      return;
+    }
+
+    const summary = await getSessionSnapshots(session, targets);
+    setSnapshotSummary(summary);
+    if (summary.matchedTargets === 0) {
+      setRunError(
+        "No valid exact-match SatChecker snapshot is cached for these settings. Click Refresh Satellite Data first.",
+      );
+      return;
+    }
+    if (!summary.complete && !allowPartial) {
+      setRunError(
+        `Only ${summary.matchedTargets} of ${targets.length} targets have a fresh SatChecker snapshot. Refresh the missing targets, or explicitly generate a partial plan below.`,
+      );
+      return;
+    }
+
+    setRunning(true);
+    try {
+      const includedTargets = allowPartial
+        ? targets.filter((t) => summary.passesByTarget[t.id] !== undefined)
+        : targets;
+      const plan = assemblePlan(
+        session,
+        allowPartial ? includedTargets : targets,
+        summary.passesByTarget,
+        "live",
+        summary.newestRetrievedAt ?? Date.now(),
+        {
+          dataOrigin: "snapshot",
+          isPartial: !summary.complete,
+          missingTargetIds: summary.missingTargetIds,
+          apiVersion: summary.apiVersion,
+          providerSource: summary.providerSource,
+        },
+      );
+      setPlan(plan);
+      toast.success(
+        plan.isPartial
+          ? "Partial observation plan ready (not complete)"
+          : "Observation plan generated from SatChecker snapshot",
+      );
+      await navigate({ to: "/results" });
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const preview = resolvedPreview.session;
+  const sessionDurationMin = preview
+    ? Math.round((preview.sessionEndMs - preview.sessionStartMs) / 60_000)
+    : null;
   const pct = progress && progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
+  const hasCompleteSnapshot = Boolean(snapshotSummary?.complete);
+  const hasPartialSnapshot = Boolean(
+    snapshotSummary && snapshotSummary.matchedTargets > 0 && !snapshotSummary.complete,
+  );
 
   return (
     <>
-      <PageHeader
-        title="Observation Planner"
-        subtitle="Four short steps: where you observe, when, with what, and which targets. Then generate your plan."
-        actions={
-          <Button variant="outline" asChild>
-            <Link to="/">
-              <ArrowLeft /> Dashboard
-            </Link>
-          </Button>
-        }
-      />
+      <div className="relative mb-7 overflow-hidden rounded-md border border-border/75 bg-[#05070d]">
+        <SurveyPlateBackdrop />
+        <div className="relative z-10 px-6 py-6 sm:px-7">
+          <PageHeader
+            className="mb-0 border-b-0 pb-0"
+            eyebrow="Sequence configuration"
+            title="Observation Planner"
+            subtitle="Configure site, session window, telescope model and target queue. Then refresh live SatChecker predictions and generate your plan."
+            actions={
+              <Button variant="outline" size="sm" asChild className="bg-[#0b101a]/75">
+                <Link to="/">
+                  <ArrowLeft /> Dashboard
+                </Link>
+              </Button>
+            }
+          />
+        </div>
+      </div>
 
-      <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]">
+      <div className="grid gap-7 xl:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="min-w-0">
           <Tabs value={step} onValueChange={(v) => setStep(v as StepId)}>
-            <TabsList className="grid h-auto w-full grid-cols-2 gap-1 bg-surface p-1 sm:grid-cols-4">
-              {STEPS.map((s, i) => (
-                <TabsTrigger key={s.id} value={s.id} className="gap-2 py-2">
-                  <span
-                    className={
-                      stepHasError(s)
-                        ? "flex size-5 items-center justify-center rounded-full bg-destructive text-[11px] font-bold text-destructive-foreground"
-                        : "flex size-5 items-center justify-center rounded-full bg-secondary text-[11px] font-bold text-foreground"
-                    }
+            {/* Four-step horizontal underline navigation (no nested pill boxes) */}
+            <TabsList className="grid h-auto w-full grid-cols-2 justify-start gap-0 rounded-none border-b border-border/75 bg-transparent p-0 md:grid-cols-4">
+              {STEPS.map((s, i) => {
+                const isActive = s.id === step;
+                const hasErr = stepHasError(s);
+                const isDone = i < stepIndex && !hasErr;
+                return (
+                  <TabsTrigger
+                    key={s.id}
+                    value={s.id}
+                    className={cn(
+                      "-mb-px flex h-auto items-center justify-start gap-2.5 rounded-none border-b-2 border-transparent bg-transparent px-3 py-3 text-left text-muted-foreground shadow-none transition-colors hover:text-foreground",
+                      "data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none",
+                    )}
                   >
-                    {stepHasError(s) ? "!" : i + 1}
-                  </span>
-                  {s.label}
-                </TabsTrigger>
-              ))}
+                    <span
+                      className={cn(
+                        "font-mono text-[11px] font-medium tabular-nums",
+                        hasErr
+                          ? "text-destructive"
+                          : isActive
+                            ? "text-primary"
+                            : isDone
+                              ? "text-success"
+                              : "text-muted-foreground/75",
+                      )}
+                    >
+                      {hasErr ? "!" : isDone ? <Check className="size-3.5" /> : s.num}
+                    </span>
+                    <span className="truncate font-display text-[13px] font-medium">{s.label}</span>
+                  </TabsTrigger>
+                );
+              })}
             </TabsList>
 
+            {/* Step 01 — Observatory */}
             <TabsContent value="observatory" className="mt-5">
               <Panel
-                title="Observatory details"
-                description="The location you will observe from."
+                title="01. Observatory"
+                description="Geographic coordinates and time zone of your observing site."
                 actions={
                   <Button variant="outline" size="sm" onClick={useExampleObservatory}>
                     <MapPin /> Use example observatory
                   </Button>
                 }
               >
-                <div className="grid gap-x-5 gap-y-3 sm:grid-cols-2">
-                  <div className="sm:col-span-2">
-                    <Field label="Observatory name" optional>
+                <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_18rem]">
+                  <div className="grid gap-x-4 gap-y-3 sm:grid-cols-2">
+                    <div className="sm:col-span-2">
+                      <Field label="Observatory name" optional>
+                        {(p) => (
+                          <Input
+                            {...p}
+                            value={inputs.observatoryName}
+                            maxLength={100}
+                            placeholder="e.g. Indian Astronomical Observatory"
+                            onChange={(e) => set({ observatoryName: e.target.value })}
+                          />
+                        )}
+                      </Field>
+                    </div>
+                    <Field label="Latitude (degrees)" hint="North is positive (-90 to +90)" error={errors["latitude"]}>
                       {(p) => (
                         <Input
                           {...p}
-                          value={inputs.observatoryName}
-                          maxLength={100}
-                          placeholder="e.g. Campus observatory"
-                          onChange={(e) => set({ observatoryName: e.target.value })}
+                          className="font-mono"
+                          inputMode="decimal"
+                          value={inputs.latitude}
+                          placeholder="e.g. 32.7794"
+                          onChange={(e) => set({ latitude: e.target.value })}
                         />
                       )}
                     </Field>
+                    <Field label="Longitude (degrees)" hint="East is positive (-180 to +180)" error={errors["longitude"]}>
+                      {(p) => (
+                        <Input
+                          {...p}
+                          className="font-mono"
+                          inputMode="decimal"
+                          value={inputs.longitude}
+                          placeholder="e.g. 78.9642"
+                          onChange={(e) => set({ longitude: e.target.value })}
+                        />
+                      )}
+                    </Field>
+                    <Field label="Elevation (metres)" hint="Above sea level" error={errors["elevation"]}>
+                      {(p) => (
+                        <Input
+                          {...p}
+                          className="font-mono"
+                          inputMode="decimal"
+                          value={inputs.elevation}
+                          placeholder="e.g. 4500"
+                          onChange={(e) => set({ elevation: e.target.value })}
+                        />
+                      )}
+                    </Field>
+                    <Field label="Time zone" hint="IANA name (e.g. Asia/Kolkata)" error={errors["timezone"]}>
+                      {(p) => (
+                        <>
+                          <Input
+                            {...p}
+                            className="font-mono"
+                            list="og-timezones"
+                            value={inputs.timezone}
+                            onChange={(e) => set({ timezone: e.target.value })}
+                          />
+                          <datalist id="og-timezones">
+                            {TIMEZONES.map((tz) => (
+                              <option key={tz} value={tz} />
+                            ))}
+                          </datalist>
+                        </>
+                      )}
+                    </Field>
                   </div>
-                  <Field label="Latitude (degrees)" hint="North is positive, from -90 to +90" error={errors["latitude"]}>
-                    {(p) => (
-                      <Input {...p} inputMode="decimal" value={inputs.latitude} placeholder="e.g. 32.7794" onChange={(e) => set({ latitude: e.target.value })} />
-                    )}
-                  </Field>
-                  <Field label="Longitude (degrees)" hint="East is positive, from -180 to +180" error={errors["longitude"]}>
-                    {(p) => (
-                      <Input {...p} inputMode="decimal" value={inputs.longitude} placeholder="e.g. 78.9642" onChange={(e) => set({ longitude: e.target.value })} />
-                    )}
-                  </Field>
-                  <Field label="Elevation above sea level (metres)" error={errors["elevation"]}>
-                    {(p) => (
-                      <Input {...p} inputMode="decimal" value={inputs.elevation} placeholder="e.g. 4500" onChange={(e) => set({ elevation: e.target.value })} />
-                    )}
-                  </Field>
-                  <Field label="Time zone" hint="IANA name, such as Asia/Kolkata" error={errors["timezone"]}>
-                    {(p) => (
-                      <>
-                        <Input {...p} list="og-timezones" value={inputs.timezone} onChange={(e) => set({ timezone: e.target.value })} />
-                        <datalist id="og-timezones">
-                          {TIMEZONES.map((tz) => (
-                            <option key={tz} value={tz} />
-                          ))}
-                        </datalist>
-                      </>
-                    )}
-                  </Field>
+                  <div className="flex flex-col justify-start">
+                    <CoordinateReticle
+                      latitude={inputs.latitude}
+                      longitude={inputs.longitude}
+                      elevation={inputs.elevation}
+                    />
+                  </div>
                 </div>
               </Panel>
             </TabsContent>
 
+            {/* Step 02 — Session */}
             <TabsContent value="session" className="mt-5">
-              <Panel title="Observation session" description="Times are in the observatory time zone and are converted to UTC for you.">
-                <div className="grid gap-x-5 gap-y-3 sm:grid-cols-2">
+              <Panel
+                title="02. Observation session"
+                description="Times are entered in the observatory time zone and converted to UTC and Julian Date."
+              >
+                <div className="grid gap-x-4 gap-y-3 sm:grid-cols-2">
                   <Field label="Observation date" error={errors["date"]}>
-                    {(p) => <Input {...p} type="date" value={inputs.date} onChange={(e) => set({ date: e.target.value })} />}
-                  </Field>
-                  <Field label="Minimum target altitude (degrees)" hint="Targets lower than this are not observed" error={errors["minAltitude"]}>
                     {(p) => (
-                      <Input {...p} inputMode="decimal" value={inputs.minAltitude} onChange={(e) => set({ minAltitude: e.target.value })} />
+                      <Input
+                        {...p}
+                        type="date"
+                        className="font-mono"
+                        value={inputs.date}
+                        onChange={(e) => set({ date: e.target.value })}
+                      />
                     )}
                   </Field>
-                  <Field label="Session start time" error={errors["startTime"]}>
-                    {(p) => <Input {...p} type="time" value={inputs.startTime} onChange={(e) => set({ startTime: e.target.value })} />}
+                  <Field label="Satellite data source" hint="“Any available source” is the most reliable">
+                    {(p) => (
+                      <Select value={inputs.dataSource} onValueChange={(v) => set({ dataSource: v as DataSource })}>
+                        <SelectTrigger id={p.id}>
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="any">Any available source</SelectItem>
+                          <SelectItem value="celestrak">CelesTrak</SelectItem>
+                          <SelectItem value="spacetrack">Space-Track (where supported)</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    )}
                   </Field>
-                  <Field label="Session end time" error={errors["endTime"]}>
-                    {(p) => <Input {...p} type="time" value={inputs.endTime} onChange={(e) => set({ endTime: e.target.value })} />}
+                  <Field label="Starting time (local)" error={errors["startTime"]}>
+                    {(p) => (
+                      <Input
+                        {...p}
+                        type="time"
+                        className="font-mono"
+                        value={inputs.startTime}
+                        onChange={(e) => set({ startTime: e.target.value })}
+                      />
+                    )}
                   </Field>
-                  <label className="flex items-center gap-3 rounded-lg border border-border bg-surface px-4 py-3 text-sm sm:col-span-2">
+                  <Field label="Ending time (local)" error={errors["endTime"]}>
+                    {(p) => (
+                      <Input
+                        {...p}
+                        type="time"
+                        className="font-mono"
+                        value={inputs.endTime}
+                        onChange={(e) => set({ endTime: e.target.value })}
+                      />
+                    )}
+                  </Field>
+                  <label className="flex cursor-pointer items-center gap-3 border-t border-border/75 pt-4 text-sm sm:col-span-2">
                     <Switch
                       checked={inputs.endsNextDay}
                       onCheckedChange={(v) => set({ endsNextDay: v, endTime: inputs.endTime })}
                     />
                     <span>
-                      <span className="font-medium text-foreground">Ends the next day</span>
-                      <span className="block text-xs text-muted-foreground">Switch on when the session runs past midnight.</span>
+                      <span className="font-medium text-foreground">Overnight session (ends next day)</span>
+                      <span className="block text-xs text-muted-foreground">
+                        Enable when the observing window continues past local midnight.
+                      </span>
                     </span>
                   </label>
-                  <div className="sm:col-span-2">
-                    <Field label="Satellite data source" hint="“Any available source” is the most reliable choice">
-                      {(p) => (
-                        <Select value={inputs.dataSource} onValueChange={(v) => set({ dataSource: v as DataSource })}>
-                          <SelectTrigger id={p.id}>
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="any">Any available source</SelectItem>
-                            <SelectItem value="celestrak">CelesTrak</SelectItem>
-                            <SelectItem value="spacetrack">Space-Track (where supported)</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      )}
-                    </Field>
-                  </div>
                 </div>
-                {preview && (
-                  <div className="mt-2 rounded-lg border border-border bg-surface p-4 font-mono text-xs text-muted-foreground">
-                    <p>
-                      UTC window: <span className="text-foreground">{formatUtc(preview.sessionStartMs)}</span> to{" "}
-                      <span className="text-foreground">{formatUtc(preview.sessionEndMs)}</span>
-                    </p>
-                    <p className="mt-1">
-                      Julian Date at start: <span className="text-foreground">{utcMsToJulianDate(preview.sessionStartMs).toFixed(5)}</span>
-                    </p>
+
+                {preview && sessionDurationMin !== null && (
+                  <div className="mt-5 grid gap-4 border-t border-border/75 pt-4 font-mono text-xs sm:grid-cols-3">
+                    <div>
+                      <p className="text-[10.5px] tracking-[0.08em] uppercase text-muted-foreground">
+                        Session duration
+                      </p>
+                      <p className="mt-1 tabular-nums text-foreground">{formatDurationMin(sessionDurationMin)}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10.5px] tracking-[0.08em] uppercase text-muted-foreground">
+                        UTC window
+                      </p>
+                      <p className="mt-1 tabular-nums text-foreground">
+                        {formatUtc(preview.sessionStartMs).slice(5)} – {formatUtc(preview.sessionEndMs).slice(11)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10.5px] tracking-[0.08em] uppercase text-muted-foreground">
+                        Start Julian Date
+                      </p>
+                      <p className="mt-1 tabular-nums text-foreground">
+                        {utcMsToJulianDate(preview.sessionStartMs).toFixed(5)}
+                      </p>
+                    </div>
                   </div>
                 )}
               </Panel>
             </TabsContent>
 
+            {/* Step 03 — Telescope */}
             <TabsContent value="telescope" className="mt-5">
-              <Panel title="Telescope configuration" description="OrbitGuard evaluates a circular field of view.">
-                <div className="grid gap-x-5 gap-y-3 sm:grid-cols-2">
+              <Panel
+                title="03. Telescope configuration"
+                description="Optical geometry and safety constraints evaluated for every candidate exposure window."
+              >
+                <div className="grid gap-x-4 gap-y-3 sm:grid-cols-2">
                   <div className="sm:col-span-2">
                     <Field label="Telescope name" optional>
                       {(p) => (
-                        <Input {...p} value={inputs.telescopeName} maxLength={100} placeholder="e.g. 0.5 m reflector" onChange={(e) => set({ telescopeName: e.target.value })} />
+                        <Input
+                          {...p}
+                          value={inputs.telescopeName}
+                          maxLength={100}
+                          placeholder="e.g. 0.5 m reflector"
+                          onChange={(e) => set({ telescopeName: e.target.value })}
+                        />
                       )}
                     </Field>
                   </div>
-                  <Field label="Field-of-view radius (degrees)" hint="This is the radius, not the diameter" error={errors["fovRadius"]}>
+                  <Field
+                    label="Field-of-view radius (degrees)"
+                    hint="Radius from boresight, not full diameter"
+                    error={errors["fovRadius"]}
+                  >
                     {(p) => (
-                      <Input {...p} inputMode="decimal" value={inputs.fovRadius} onChange={(e) => set({ fovRadius: e.target.value })} />
+                      <Input
+                        {...p}
+                        className="font-mono"
+                        inputMode="decimal"
+                        value={inputs.fovRadius}
+                        onChange={(e) => set({ fovRadius: e.target.value })}
+                      />
                     )}
                   </Field>
-                  <Field label="Observation safety buffer (minutes)" optional hint="Extra margin before and after each block when counting passes" error={errors["bufferMin"]}>
+                  <Field
+                    label="Minimum target altitude (degrees)"
+                    hint="Targets below this elevation are excluded"
+                    error={errors["minAltitude"]}
+                  >
                     {(p) => (
-                      <Input {...p} inputMode="decimal" value={inputs.bufferMin} onChange={(e) => set({ bufferMin: e.target.value })} />
+                      <Input
+                        {...p}
+                        className="font-mono"
+                        inputMode="decimal"
+                        value={inputs.minAltitude}
+                        onChange={(e) => set({ minAltitude: e.target.value })}
+                      />
                     )}
                   </Field>
+                  <div className="sm:col-span-2 sm:max-w-xs">
+                    <Field
+                      label="Safety buffer (minutes)"
+                      optional
+                      hint="Margin added before and after each block when counting crossings"
+                      error={errors["bufferMin"]}
+                    >
+                      {(p) => (
+                        <Input
+                          {...p}
+                          className="font-mono"
+                          inputMode="decimal"
+                          value={inputs.bufferMin}
+                          onChange={(e) => set({ bufferMin: e.target.value })}
+                        />
+                      )}
+                    </Field>
+                  </div>
                 </div>
-                <div className="mt-2 flex items-center gap-4 rounded-lg border border-border bg-surface p-4">
-                  <svg viewBox="0 0 80 80" className="size-16 shrink-0" aria-hidden="true">
-                    <circle cx="40" cy="40" r="32" fill="none" className="stroke-primary" strokeWidth="1.5" strokeDasharray="4 3" />
-                    <circle cx="40" cy="40" r="2.5" className="fill-foreground" />
-                    <line x1="40" y1="40" x2="72" y2="40" className="stroke-accent" strokeWidth="1.5" />
-                    <text x="56" y="35" textAnchor="middle" className="fill-accent font-mono text-[9px]">r</text>
-                  </svg>
-                  <p className="text-sm text-muted-foreground">
-                    The field-of-view radius determines the angular region around the target in which
-                    satellite crossings are evaluated.
-                  </p>
+                <div className="mt-4">
+                  <FovSchematic
+                    fovRadius={inputs.fovRadius}
+                    minAltitude={inputs.minAltitude}
+                    bufferMin={inputs.bufferMin}
+                  />
                 </div>
               </Panel>
             </TabsContent>
 
+            {/* Step 04 — Targets */}
             <TabsContent value="targets" className="mt-5">
               <Panel
-                title="Observation queue"
-                description="Add every target you want to observe in this session."
+                title="04. Target queue"
+                description="Add astronomical targets with J2000 coordinates, exposure duration and scientific priority."
                 actions={
                   <div className="flex flex-wrap gap-2">
                     <Button variant="outline" size="sm" onClick={loadExamples}>
-                      <Sparkles /> Load Example Targets
+                      <Sparkles /> Load examples
                     </Button>
                     <Button size="sm" onClick={openAdd}>
-                      <Plus /> Add Target
+                      <Plus /> Add target
                     </Button>
                   </div>
                 }
@@ -468,51 +797,72 @@ function Planner() {
                 {inputs.targets.length === 0 ? (
                   <EmptyState
                     title="No targets in the queue"
-                    text="Add your own target, or load three sample targets to try OrbitGuard."
+                    text="Add your own targets with RA/Dec coordinates, or load three sample deep-sky targets."
                     action={
-                      <Button onClick={openAdd}>
-                        <Plus /> Add Target
-                      </Button>
+                      <div className="flex flex-wrap justify-center gap-2">
+                        <Button onClick={openAdd}>
+                          <Plus /> Add target
+                        </Button>
+                        <Button variant="outline" onClick={loadExamples}>
+                          Load examples
+                        </Button>
+                      </div>
                     }
                   />
                 ) : (
-                  <div className="overflow-x-auto rounded-lg border border-border">
+                  <div className="overflow-x-auto border-t border-border/75">
                     <Table>
                       <TableHeader>
-                        <TableRow>
-                          <TableHead>#</TableHead>
-                          <TableHead>Target</TableHead>
-                          <TableHead className="text-right">RA (°)</TableHead>
-                          <TableHead className="text-right">Dec (°)</TableHead>
-                          <TableHead className="text-right">Duration</TableHead>
-                          <TableHead>Priority</TableHead>
-                          <TableHead className="text-right">Actions</TableHead>
+                        <TableRow className="border-border/75 hover:bg-transparent">
+                          <TableHead className="w-10 font-mono text-[10.5px] uppercase tracking-[0.06em]">#</TableHead>
+                          <TableHead className="font-mono text-[10.5px] uppercase tracking-[0.06em]">Target</TableHead>
+                          <TableHead className="text-right font-mono text-[10.5px] uppercase tracking-[0.06em]">RA (°)</TableHead>
+                          <TableHead className="text-right font-mono text-[10.5px] uppercase tracking-[0.06em]">Dec (°)</TableHead>
+                          <TableHead className="text-right font-mono text-[10.5px] uppercase tracking-[0.06em]">Exposure</TableHead>
+                          <TableHead className="font-mono text-[10.5px] uppercase tracking-[0.06em]">Priority</TableHead>
+                          <TableHead className="text-right font-mono text-[10.5px] uppercase tracking-[0.06em]">Actions</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
                         {inputs.targets.map((t, i) => (
                           <TableRow key={t.id}>
-                            <TableCell className="font-mono text-muted-foreground">{i + 1}</TableCell>
+                            <TableCell className="font-mono text-xs tabular-nums text-muted-foreground">
+                              {String(i + 1).padStart(2, "0")}
+                            </TableCell>
                             <TableCell className="font-medium text-foreground">{t.name}</TableCell>
-                            <TableCell className="text-right font-mono">{t.ra}</TableCell>
-                            <TableCell className="text-right font-mono">{t.dec}</TableCell>
-                            <TableCell className="text-right font-mono">{t.durationMin} min</TableCell>
+                            <TableCell className="text-right font-mono text-xs tabular-nums">
+                              {t.ra.toFixed(4)}
+                            </TableCell>
+                            <TableCell className="text-right font-mono text-xs tabular-nums">
+                              {t.dec.toFixed(4)}
+                            </TableCell>
+                            <TableCell className="text-right font-mono text-xs tabular-nums">
+                              {t.durationMin} min
+                            </TableCell>
                             <TableCell>
                               <PriorityBadge priority={t.priority} />
                             </TableCell>
                             <TableCell>
                               <div className="flex justify-end gap-1">
-                                <Button variant="ghost" size="icon" aria-label={`Edit ${t.name}`} onClick={() => openEdit(t)}>
-                                  <Pencil />
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="size-8"
+                                  aria-label={`Edit ${t.name}`}
+                                  onClick={() => openEdit(t)}
+                                >
+                                  <Pencil className="size-3.5" />
                                 </Button>
                                 <Button
                                   variant="ghost"
                                   size="icon"
+                                  className="size-8 text-destructive hover:text-destructive"
                                   aria-label={`Remove ${t.name}`}
-                                  className="text-destructive hover:text-destructive"
-                                  onClick={() => set({ targets: inputs.targets.filter((x) => x.id !== t.id) })}
+                                  onClick={() =>
+                                    set({ targets: inputs.targets.filter((x) => x.id !== t.id) })
+                                  }
                                 >
-                                  <Trash2 />
+                                  <Trash2 className="size-3.5" />
                                 </Button>
                               </div>
                             </TableCell>
@@ -526,92 +876,283 @@ function Planner() {
             </TabsContent>
           </Tabs>
 
-          <div className="mt-5 flex justify-between gap-3">
+          <div className="mt-5 flex items-center justify-between gap-3">
             <Button
               variant="outline"
+              size="sm"
               disabled={stepIndex === 0}
               onClick={() => setStep(STEPS[stepIndex - 1]?.id ?? "observatory")}
             >
-              <ArrowLeft /> Back
+              <ArrowLeft /> Previous step
             </Button>
             {stepIndex < STEPS.length - 1 && (
-              <Button onClick={() => setStep(STEPS[stepIndex + 1]?.id ?? "targets")}>
+              <Button size="sm" onClick={() => setStep(STEPS[stepIndex + 1]?.id ?? "targets")}>
                 Next: {STEPS[stepIndex + 1]?.label} <ArrowRight />
               </Button>
             )}
           </div>
         </div>
 
-        <aside className="xl:sticky xl:top-36 xl:self-start">
-          <Panel title="Plan summary">
-            <dl className="space-y-2.5 text-sm">
+        {/* Sticky Plan Control & Transparent Generation Monitor */}
+        <aside className="xl:sticky xl:top-24 xl:self-start">
+          <Panel variant="midnight" title="Plan control">
+            <dl className="space-y-2 text-xs">
               {[
-                ["Observatory", inputs.observatoryName || (inputs.latitude && inputs.longitude ? `${inputs.latitude}°, ${inputs.longitude}°` : "Not set")],
-                ["Session", hydrated && inputs.date ? `${inputs.date}, ${inputs.startTime}–${inputs.endTime}` : "Not set"],
-                ["Field-of-view radius", inputs.fovRadius ? `${inputs.fovRadius}°` : "Not set"],
-                ["Minimum altitude", inputs.minAltitude ? `${inputs.minAltitude}°` : "Not set"],
-                ["Targets in queue", String(inputs.targets.length)],
+                [
+                  "Observatory",
+                  inputs.observatoryName ||
+                    (inputs.latitude && inputs.longitude
+                      ? `${inputs.latitude}°, ${inputs.longitude}°`
+                      : "Not set"),
+                ],
+                [
+                  "Session",
+                  hydrated && inputs.date
+                    ? `${inputs.date} · ${inputs.startTime}–${inputs.endTime}`
+                    : "Not set",
+                ],
+                ["FOV radius", inputs.fovRadius ? `${inputs.fovRadius}°` : "Not set"],
+                ["Min altitude", inputs.minAltitude ? `${inputs.minAltitude}°` : "Not set"],
+                ["Targets queued", String(inputs.targets.length)],
               ].map(([k, v]) => (
                 <div key={k} className="flex justify-between gap-3">
                   <dt className="text-muted-foreground">{k}</dt>
-                  <dd className="min-w-0 truncate text-right font-medium text-foreground">{v}</dd>
+                  <dd className="min-w-0 truncate text-right font-mono tabular-nums text-foreground">
+                    {v}
+                  </dd>
                 </div>
               ))}
-              <div className="flex justify-between gap-3">
+              <div className="flex justify-between gap-3 pt-1">
                 <dt className="text-muted-foreground">Mode</dt>
                 <dd className="flex items-center gap-2 font-medium text-foreground">
-                  {mode === "demo" ? <DemoBadge /> : "Live Prediction"}
+                  {mode === "demo" ? (
+                    <DemoBadge />
+                  ) : (
+                    <span className="text-primary">Live Prediction</span>
+                  )}
                 </dd>
               </div>
             </dl>
 
-            <Button
-              size="lg"
-              className="mt-5 w-full bg-gradient-primary text-primary-foreground shadow-glow hover:opacity-90"
-              onClick={generate}
-              disabled={running || !hydrated}
-            >
-              {running ? <Loader2 className="animate-spin" /> : <Sparkles />}
-              Generate Observation Plan
-            </Button>
-
-            {running && progress && (
-              <div className="mt-4 space-y-2" role="status">
-                <Progress value={pct} />
-                <p className="text-xs text-muted-foreground">
-                  {progress.label} ({progress.done} of {progress.total})
-                </p>
-                {mode === "live" && (
-                  <>
-                    <p className="text-xs text-muted-foreground">
-                      Live predictions are calculated by SatChecker and can take a few minutes.
+            {mode === "live" && (
+              <div className="mt-4 border-t border-border/75 pt-3.5 text-xs">
+                <div className="flex items-center gap-2 font-mono text-[10.5px] font-medium tracking-[0.08em] uppercase text-foreground">
+                  <Database className="size-3.5 text-primary" />
+                  <span>Prediction snapshot</span>
+                </div>
+                {snapshotSummary && snapshotSummary.totalTargets > 0 ? (
+                  hasCompleteSnapshot ? (
+                    <p className="mt-1.5 leading-relaxed text-muted-foreground">
+                      Cached exact match ({snapshotSummary.matchedTargets}/{snapshotSummary.totalTargets} targets).
+                      Retrieved{" "}
+                      <span className="font-mono text-foreground">
+                        {formatDateTime(snapshotSummary.oldestRetrievedAt!, inputs.timezone)}
+                      </span>
+                      . Valid until{" "}
+                      <span className="font-mono text-foreground">
+                        {formatDateTime(snapshotSummary.expiresAt!, inputs.timezone)}
+                      </span>
+                      .
                     </p>
-                    <Button variant="outline" size="sm" className="w-full" onClick={() => abortRef.current?.abort()}>
-                      Cancel
-                    </Button>
-                  </>
+                  ) : hasPartialSnapshot ? (
+                    <p className="mt-1.5 leading-relaxed text-warning">
+                      Partial snapshot: {snapshotSummary.matchedTargets} of {snapshotSummary.totalTargets} targets cached.
+                      Refresh the remaining targets for a complete plan.
+                    </p>
+                  ) : (
+                    <p className="mt-1.5 leading-relaxed text-muted-foreground">
+                      No exact-match snapshot cached yet. Refresh Satellite Data to retrieve genuine SatChecker passes.
+                    </p>
+                  )
+                ) : (
+                  <p className="mt-1.5 leading-relaxed text-muted-foreground">
+                    Complete observatory, session and target inputs to check for a cached snapshot.
+                  </p>
                 )}
+              </div>
+            )}
+
+            <p className="mt-4 text-[11px] leading-relaxed text-muted-foreground">
+              {mode === "demo"
+                ? "Generates synthetic sample passes locally for interface testing."
+                : "Retrieves or uses verified SatChecker snapshots, computes Astronomy Engine visibility and assigns conflict-reduced slots."}
+            </p>
+
+            <div className="mt-3 flex flex-col gap-2">
+              {mode === "live" && (
+                <Button
+                  size="lg"
+                  variant={hasCompleteSnapshot ? "outline" : "default"}
+                  className="w-full"
+                  onClick={() => void refreshSatelliteData()}
+                  disabled={running || !hydrated}
+                >
+                  {running && progress ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                  Refresh Satellite Data
+                </Button>
+              )}
+
+              <Button
+                size="lg"
+                className="w-full"
+                variant={mode === "demo" || hasCompleteSnapshot ? "default" : "outline"}
+                onClick={() => void generateNightPlan(false)}
+                disabled={running || !hydrated || (mode === "live" && !hasCompleteSnapshot)}
+              >
+                {running && !progress ? <Loader2 className="animate-spin" /> : <Sparkles />}
+                {mode === "demo" ? "Generate Demo Plan" : "Generate Night Plan"}
+              </Button>
+            </div>
+
+            {/* Transparent Plan Generation Progress Monitor */}
+            {running && progress && (
+              <div
+                className="mt-4 space-y-3 border-t border-primary/40 pt-4"
+                role="status"
+                aria-live="polite"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-mono text-[10.5px] font-medium tracking-[0.08em] uppercase text-foreground">
+                    Live retrieval monitor
+                  </span>
+                  <span className="font-mono tabular-nums text-muted-foreground">
+                    {Math.floor(progress.elapsedMs / 1000)}s / {Math.round(progress.deadlineMs / 1000)}s
+                  </span>
+                </div>
+                <Progress value={pct} className="h-1.5" />
+                <p className="text-[11px] text-muted-foreground">{progress.label}</p>
+
+                <dl className="grid grid-cols-3 gap-2 border-y border-border/80 py-2 text-[11px]">
+                  <div>
+                    <dt className="text-muted-foreground">Requested</dt>
+                    <dd className="font-mono tabular-nums text-foreground">{progress.requestedTargets}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-muted-foreground">Submitted</dt>
+                    <dd className="font-mono tabular-nums text-foreground">
+                      {progress.submitted}/{progress.total}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-muted-foreground">Done</dt>
+                    <dd className="font-mono tabular-nums text-success">{progress.completed}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-muted-foreground">Processing</dt>
+                    <dd className="font-mono tabular-nums text-primary">{progress.processing}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-muted-foreground">Failed</dt>
+                    <dd className="font-mono tabular-nums text-destructive">{progress.failed}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-muted-foreground">Windows</dt>
+                    <dd className="font-mono tabular-nums text-foreground">{progress.total}</dd>
+                  </div>
+                </dl>
+
+                {progress.targets.length > 0 && (
+                  <ul className="max-h-52 space-y-2 overflow-auto">
+                    {progress.targets.map((tp) => {
+                      const st = targetStateStyle(tp.state);
+                      return (
+                        <li
+                          key={tp.targetId}
+                          className="border-b border-border/60 py-2 text-[11px] last:border-b-0"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-medium text-foreground">{tp.targetName}</span>
+                            <span className={cn("shrink-0 font-mono text-[10px] font-semibold", st.tone)}>
+                              {st.text}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] text-muted-foreground">
+                            <span>
+                              Sub {tp.jobsSubmitted}/{tp.jobsTotal}
+                              {tp.upstreamStatus
+                                ? ` · ${tp.upstreamStatus}${tp.progressPct !== null ? ` ${tp.progressPct}%` : ""}`
+                                : ""}
+                            </span>
+                            {tp.sampleCount !== null && tp.passCount !== null ? (
+                              <span className="text-foreground">
+                                {tp.sampleCount} samples · {tp.passCount} passes
+                              </span>
+                            ) : (
+                              <span>Win {tp.jobsDone}/{tp.jobsTotal}</span>
+                            )}
+                          </div>
+                          {tp.error && (
+                            <p className="mt-1 text-[10px] text-destructive">{tp.error}</p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="w-full"
+                  onClick={() => abortRef.current?.abort()}
+                >
+                  Cancel retrieval
+                </Button>
               </div>
             )}
 
             {runError && (
               <Alert variant="destructive" className="mt-4">
                 <AlertCircle className="size-4" />
-                <AlertTitle>Live predictions could not be retrieved</AlertTitle>
+                <AlertTitle>Live predictions incomplete</AlertTitle>
                 <AlertDescription>
-                  <p className="break-words">{runError}</p>
-                  <p className="mt-2">No plan was created. You can try again, or continue with clearly labelled sample data.</p>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="mt-3 border-warning/60 text-warning hover:bg-warning/10 hover:text-warning"
-                    onClick={() => {
-                      setMode("demo");
-                      setRunError(null);
-                    }}
-                  >
-                    <FlaskConical /> Switch to Demo Mode
-                  </Button>
+                  <p className="break-words text-xs">{runError}</p>
+                  {partialOutcome && partialOutcome.failedTargets.length > 0 && (
+                    <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs">
+                      {partialOutcome.failedTargets.map((ft) => (
+                        <li key={ft.targetId}>
+                          <span className="font-medium">{ft.targetName}:</span>{" "}
+                          {ft.timedOut ? "timed out" : ft.error}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <div className="mt-3 flex flex-col gap-2">
+                    {snapshotSummary && snapshotSummary.missingTargetIds.length > 0 && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full"
+                        onClick={() => void refreshSatelliteData(snapshotSummary.missingTargetIds)}
+                        disabled={running}
+                      >
+                        <RefreshCw /> Retry missing targets ({snapshotSummary.missingTargetIds.length})
+                      </Button>
+                    )}
+                    {hasPartialSnapshot && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full border-warning/60 text-warning hover:bg-warning/10 hover:text-warning"
+                        onClick={() => void generateNightPlan(true)}
+                        disabled={running}
+                      >
+                        Generate partial plan ({snapshotSummary?.matchedTargets}/{snapshotSummary?.totalTargets})
+                      </Button>
+                    )}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="w-full border-warning/60 text-warning hover:bg-warning/10 hover:text-warning"
+                      onClick={() => {
+                        setMode("demo");
+                        setRunError(null);
+                        setPartialOutcome(null);
+                      }}
+                    >
+                      <FlaskConical /> Switch to Demo Mode
+                    </Button>
+                  </div>
                 </AlertDescription>
               </Alert>
             )}
@@ -634,21 +1175,56 @@ function Planner() {
           >
             <div className="sm:col-span-2">
               <Field label="Target name" error={draftErrors["name"]}>
-                {(p) => <Input {...p} autoFocus value={draft.name} maxLength={80} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />}
+                {(p) => (
+                  <Input
+                    {...p}
+                    autoFocus
+                    value={draft.name}
+                    maxLength={80}
+                    onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                  />
+                )}
               </Field>
             </div>
             <Field label="Right Ascension (degrees)" hint="0 to 360" error={draftErrors["ra"]}>
-              {(p) => <Input {...p} inputMode="decimal" value={draft.ra} onChange={(e) => setDraft({ ...draft, ra: e.target.value })} />}
+              {(p) => (
+                <Input
+                  {...p}
+                  className="font-mono"
+                  inputMode="decimal"
+                  value={draft.ra}
+                  onChange={(e) => setDraft({ ...draft, ra: e.target.value })}
+                />
+              )}
             </Field>
             <Field label="Declination (degrees)" hint="-90 to +90" error={draftErrors["dec"]}>
-              {(p) => <Input {...p} inputMode="decimal" value={draft.dec} onChange={(e) => setDraft({ ...draft, dec: e.target.value })} />}
+              {(p) => (
+                <Input
+                  {...p}
+                  className="font-mono"
+                  inputMode="decimal"
+                  value={draft.dec}
+                  onChange={(e) => setDraft({ ...draft, dec: e.target.value })}
+                />
+              )}
             </Field>
-            <Field label="Observation duration (minutes)" error={draftErrors["durationMin"]}>
-              {(p) => <Input {...p} inputMode="decimal" value={draft.durationMin} onChange={(e) => setDraft({ ...draft, durationMin: e.target.value })} />}
+            <Field label="Exposure duration (minutes)" error={draftErrors["durationMin"]}>
+              {(p) => (
+                <Input
+                  {...p}
+                  className="font-mono"
+                  inputMode="decimal"
+                  value={draft.durationMin}
+                  onChange={(e) => setDraft({ ...draft, durationMin: e.target.value })}
+                />
+              )}
             </Field>
             <Field label="Scientific priority">
               {(p) => (
-                <Select value={draft.priority} onValueChange={(v) => setDraft({ ...draft, priority: v as Priority })}>
+                <Select
+                  value={draft.priority}
+                  onValueChange={(v) => setDraft({ ...draft, priority: v as Priority })}
+                >
                   <SelectTrigger id={p.id}>
                     <SelectValue />
                   </SelectTrigger>

@@ -1,28 +1,27 @@
 import { cn } from "@/lib/utils";
 
-/** Orbital ring around a telescope aperture, with one satellite on the ring. */
+/** Minimal aperture reticle with tilted orbital track and single passing body. */
 export function LogoMark({ className }: { className?: string }) {
   return (
-    <svg viewBox="0 0 64 64" className={cn("size-9", className)} aria-hidden="true">
-      <defs>
-        <linearGradient id="og-ring" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="var(--primary)" />
-          <stop offset="1" stopColor="var(--primary-glow)" />
-        </linearGradient>
-      </defs>
+    <svg viewBox="0 0 64 64" className={cn("size-7", className)} aria-hidden="true">
       <ellipse
         cx="32"
         cy="32"
         rx="26"
-        ry="11"
-        transform="rotate(-28 32 32)"
+        ry="10.5"
+        transform="rotate(-26 32 32)"
         fill="none"
-        stroke="url(#og-ring)"
-        strokeWidth="3"
+        stroke="var(--primary)"
+        strokeOpacity="0.9"
+        strokeWidth="2.4"
       />
-      <circle cx="32" cy="32" r="9.5" fill="none" stroke="var(--foreground)" strokeWidth="3" />
-      <circle cx="32" cy="32" r="3" fill="var(--foreground)" />
-      <circle cx="54.5" cy="19.5" r="4" fill="var(--primary-glow)" />
+      <circle cx="32" cy="32" r="10" fill="none" stroke="var(--foreground)" strokeWidth="2.2" />
+      <line x1="32" y1="18" x2="32" y2="24" stroke="var(--muted-foreground)" strokeWidth="1.6" />
+      <line x1="32" y1="40" x2="32" y2="46" stroke="var(--muted-foreground)" strokeWidth="1.6" />
+      <line x1="18" y1="32" x2="24" y2="32" stroke="var(--muted-foreground)" strokeWidth="1.6" />
+      <line x1="40" y1="32" x2="46" y2="32" stroke="var(--muted-foreground)" strokeWidth="1.6" />
+      <circle cx="32" cy="32" r="2.2" fill="var(--foreground)" />
+      <circle cx="53.5" cy="20.5" r="3.4" fill="var(--warning)" />
     </svg>
   );
 }
@@ -31,8 +30,8 @@ export function Logo({ className }: { className?: string }) {
   return (
     <span className={cn("flex items-center gap-2.5", className)}>
       <LogoMark />
-      <span className="font-display text-lg font-semibold tracking-tight text-foreground">
-        Orbit<span className="text-gradient-primary">Guard</span>
+      <span className="font-display text-[17px] font-medium tracking-[-0.02em] text-foreground">
+        Orbit<span className="text-primary">Guard</span>
       </span>
     </span>
   );

@@ -28,7 +28,13 @@ export function scheduleToCsv(plan: PlanResult, schedule: Schedule, label: strin
       "note",
     ],
   ];
-  const mode = plan.mode === "demo" ? "DEMO DATA (synthetic satellite data)" : "live SatChecker";
+  const baseMode =
+    plan.mode === "demo"
+      ? "DEMO DATA (synthetic satellite data)"
+      : plan.dataOrigin === "snapshot"
+        ? `SatChecker snapshot (retrieved ${formatUtc(plan.retrievedAt)})`
+        : "live SatChecker";
+  const mode = plan.isPartial ? `${baseMode} — PARTIAL PLAN` : baseMode;
   for (const b of schedule.blocks) {
     const t = plan.targets.find((x) => x.id === b.targetId);
     if (!t) continue;
