@@ -31,15 +31,15 @@ export class PredictionError extends Error {}
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     if (signal.aborted) return reject(new PredictionError("Cancelled."));
-    const id = setTimeout(resolve, ms);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(id);
-        reject(new PredictionError("Cancelled."));
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      clearTimeout(id);
+      reject(new PredictionError("Cancelled."));
+    };
+    const id = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 
 /** Live predictions for every target across the whole session. Throws on any failure; never substitutes data. */
@@ -62,11 +62,18 @@ export async function fetchLivePasses(
   }
   const collected: Record<string, SatPass[]> = {};
   for (const t of targets) collected[t.id] = [];
+  const runController = new AbortController();
+  const abortRun = () => runController.abort();
+  if (signal.aborted) abortRun();
+  else signal.addEventListener("abort", abortRun, { once: true });
   let done = 0;
   let next = 0;
+  let stopped = false;
   onProgress({ done, total: jobs.length, label: "Sending requests to SatChecker" });
 
   const runJob = async (job: (typeof jobs)[number]) => {
+    if (runController.signal.aborted) throw new PredictionError("Cancelled.");
+    onProgress({ done, total: jobs.length, label: `Submitting ${job.target.name} to SatChecker` });
     const submitted = await api.submit({
       data: {
         latitude: session.latitude,
@@ -81,9 +88,10 @@ export async function fetchLivePasses(
       },
     });
     if (!submitted.ok) throw new PredictionError(`${job.target.name}: ${submitted.error}`);
+    onProgress({ done, total: jobs.length, label: `Waiting for SatChecker: ${job.target.name}` });
     const started = Date.now();
     for (;;) {
-      await sleep(POLL_MS, signal);
+      await sleep(POLL_MS, runController.signal);
       const res = await api.status({
         data: { taskId: submitted.taskId, fovRadius: session.fovRadius },
       });
@@ -101,10 +109,11 @@ export async function fetchLivePasses(
   };
 
   const worker = async () => {
-    while (next < jobs.length) {
+    while (!stopped && next < jobs.length) {
       const job = jobs[next++];
       if (!job) return;
       await runJob(job);
+      if (stopped) return;
       done++;
       onProgress({ done, total: jobs.length, label: `Received predictions for ${job.target.name}` });
     }
@@ -113,10 +122,15 @@ export async function fetchLivePasses(
   try {
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, worker));
   } catch (err) {
+    stopped = true;
     next = jobs.length;
-    if (err instanceof PredictionError) throw err;
-    console.error(err);
+    runController.abort();
+    if (signal.aborted) throw new PredictionError("Cancelled.");
+    if (err instanceof PredictionError && err.message !== "Cancelled.") throw err;
+    if (!(err instanceof PredictionError)) console.error(err);
     throw new PredictionError("The satellite prediction service could not be reached.");
+  } finally {
+    signal.removeEventListener("abort", abortRun);
   }
 
   const out: Record<string, SatPass[]> = {};

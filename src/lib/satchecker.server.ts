@@ -62,7 +62,7 @@ export async function submitFovTask(p: FovRequest): Promise<SubmitResult> {
   });
   const r = await getJson(`${BASE}/fov/satellite-passes/?${q.toString()}`);
   if ("error" in r) return { ok: false, error: r.error };
-  if (r.status >= 400) return { ok: false, error: describe(r.body, r.status) };
+  if (r.status < 200 || r.status >= 300) return { ok: false, error: describe(r.body, r.status) };
   if (isObj(r.body) && typeof r.body["task_id"] === "string") {
     return { ok: true, taskId: r.body["task_id"] };
   }
@@ -71,25 +71,34 @@ export async function submitFovTask(p: FovRequest): Promise<SubmitResult> {
 
 function parseSatellites(data: unknown, fovRadius: number): { passes: SatPass[]; samples: number; sats: number } | null {
   if (!isObj(data) || !isObj(data["satellites"])) return null;
+  const satellites = data["satellites"];
+  const entries = Object.entries(satellites);
+  const reportedSamples = numOrNull(data["total_position_results"]);
+  const reportedSatellites = numOrNull(data["total_satellites"]);
+  if (reportedSatellites !== null && reportedSatellites !== entries.length) return null;
+
   const samples: PositionSample[] = [];
+  let rawSamples = 0;
   let sats = 0;
-  for (const [key, raw] of Object.entries(data["satellites"])) {
-    if (!isObj(raw) || !Array.isArray(raw["positions"])) continue;
+  for (const [key, raw] of entries) {
+    if (!isObj(raw) || !Array.isArray(raw["positions"])) return null;
     const name = strOrNull(raw["name"]) ?? key;
     const noradId = numOrNull(raw["norad_id"]);
     const orbital = isObj(raw["orbital_data"]) ? raw["orbital_data"] : {};
     let used = false;
     for (const pos of raw["positions"]) {
-      if (!isObj(pos)) continue;
+      if (!isObj(pos)) return null;
+      rawSamples++;
       const when = strOrNull(pos["date_time"]);
       const jd = numOrNull(pos["julian_date"]);
       const timeMs =
         (when ? parseUtcString(when) : null) ??
         (jd !== null ? Math.round((jd - 2_440_587.5) * 86_400_000) : null);
-      if (timeMs === null) continue;
       const angle = numOrNull(pos["angle"]);
+      // A sample without a valid time or angular separation cannot be used safely.
+      if (timeMs === null || angle === null) return null;
       // SatChecker pads the search cone; keep only samples inside the requested radius.
-      if (angle !== null && angle > fovRadius) continue;
+      if (angle > fovRadius) continue;
       used = true;
       samples.push({
         noradId,
@@ -107,12 +116,14 @@ function parseSatellites(data: unknown, fovRadius: number): { passes: SatPass[];
     }
     if (used) sats++;
   }
+  if (reportedSamples !== null && reportedSamples !== rawSamples) return null;
   return { passes: groupSamplesIntoPasses(samples), samples: samples.length, sats };
 }
 
 export async function fetchFovTask(taskId: string, fovRadius: number): Promise<StatusResult> {
   const r = await getJson(`${BASE}/fov/task-status/${taskId}`);
   if ("error" in r) return { state: "failed", error: r.error };
+  if (r.status < 200 || r.status >= 300) return { state: "failed", error: describe(r.body, r.status) };
   if (!isObj(r.body)) {
     return { state: "failed", error: "SatChecker returned a response OrbitGuard could not read." };
   }
@@ -123,7 +134,10 @@ export async function fetchFovTask(taskId: string, fovRadius: number): Promise<S
   if (status === "SUCCESS") {
     const parsed = parseSatellites(r.body["data"], fovRadius);
     if (!parsed) {
-      return { state: "failed", error: "SatChecker finished but its result had an unexpected structure." };
+      return {
+        state: "failed",
+        error: "SatChecker returned invalid satellite prediction data. No plan was created; please try again.",
+      };
     }
     return {
       state: "success",
@@ -133,7 +147,15 @@ export async function fetchFovTask(taskId: string, fovRadius: number): Promise<S
       retrievedAt: Date.now(),
     };
   }
-  return { state: "failed", error: describe(r.body, r.status) };
+  if (status === "FAILURE" || status === "FAILED" || status === "REVOKED" || status === "CANCELLED") {
+    return { state: "failed", error: describe(r.body, r.status) };
+  }
+  return {
+    state: "failed",
+    error: status
+      ? `SatChecker returned the unknown task state “${status}”. Please try again.`
+      : "SatChecker returned no task state. Please try again.",
+  };
 }
 
 export async function pingSatChecker(): Promise<{ ok: boolean; checkedAt: number; latencyMs: number | null }> {

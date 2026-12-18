@@ -175,6 +175,7 @@ function Results() {
                     <TableRow>
                       <TableHead>Satellite</TableHead>
                       <TableHead>NORAD ID</TableHead>
+                      <TableHead>Orbital source</TableHead>
                       <TableHead>Target</TableHead>
                       <TableHead>UTC time</TableHead>
                       <TableHead className="text-right">RA</TableHead>
@@ -190,6 +191,13 @@ function Results() {
                       <TableRow key={`${t.id}-${i}`} className="font-mono text-xs">
                         <TableCell className="font-sans text-sm text-foreground">{p.name}</TableCell>
                         <TableCell>{p.noradId ?? "–"}</TableCell>
+                        <TableCell className="font-sans">
+                          {p.source === "celestrak"
+                            ? "CelesTrak"
+                            : p.source === "spacetrack"
+                              ? "Space-Track"
+                              : (p.source ?? "–")}
+                        </TableCell>
                         <TableCell className="font-sans">{t.name}</TableCell>
                         <TableCell>{formatUtc(p.closestMs, true)}</TableCell>
                         <TableCell className="text-right">{p.ra?.toFixed(3) ?? "–"}</TableCell>

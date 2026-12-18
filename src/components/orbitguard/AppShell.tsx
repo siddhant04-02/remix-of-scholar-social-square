@@ -62,7 +62,7 @@ export function DemoBadge({ className }: { className?: string }) {
         className,
       )}
     >
-      DEMO
+      DEMO DATA
     </span>
   );
 }

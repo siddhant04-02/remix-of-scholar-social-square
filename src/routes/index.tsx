@@ -86,6 +86,15 @@ function Dashboard() {
   const upcoming = plan && now !== null && plan.session.sessionEndMs > now ? 1 : 0;
   const livePlan = plan && plan.mode === "live" ? plan : null;
   const epochs = livePlan ? epochRange(livePlan) : null;
+  const orbitalSources = livePlan
+    ? [
+        ...new Set(
+          Object.values(livePlan.passesByTarget).flatMap((passes) =>
+            passes.map((p) => p.source).filter((source): source is string => source !== null),
+          ),
+        ),
+      ]
+    : [];
 
   return (
     <>
@@ -192,7 +201,17 @@ function Dashboard() {
               )}
             </StatusRow>
             <StatusRow label="Orbital data source">
-              {SOURCE_LABEL[(livePlan?.session.dataSource ?? inputs.dataSource) as keyof typeof SOURCE_LABEL]}
+              {livePlan ? (
+                orbitalSources.length > 0 ? (
+                  orbitalSources
+                    .map((source) => SOURCE_LABEL[source as keyof typeof SOURCE_LABEL] ?? source)
+                    .join(", ")
+                ) : (
+                  <span className="text-muted-foreground">Not supplied in the response</span>
+                )
+              ) : (
+                <span className="text-muted-foreground">Available after a live plan</span>
+              )}
             </StatusRow>
             <StatusRow label="Orbital-element epochs">
               {epochs ?? (
