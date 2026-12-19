@@ -76,12 +76,13 @@ export function groupSamplesIntoPasses(samples: PositionSample[], gapMs = PASS_G
 /** Joins passes of the same satellite that were split across request windows. */
 export function mergePasses(passes: SatPass[], gapMs = PASS_GAP_MS): SatPass[] {
   const sorted = [...passes].sort((a, b) => a.startMs - b.startMs);
-  const open = new Map<string, SatPass>();
+  const indexBySat = new Map<string, number>();
   const out: SatPass[] = [];
   for (const p of sorted) {
     const key = satKey(p);
-    const prev = open.get(key);
-    if (prev && p.startMs - prev.endMs <= gapMs) {
+    const prevIdx = indexBySat.get(key);
+    const prev = prevIdx !== undefined ? out[prevIdx] : undefined;
+    if (prev && prevIdx !== undefined && p.startMs - prev.endMs <= gapMs) {
       const closer = p.angle !== null && (prev.angle === null || p.angle < prev.angle);
       const merged: SatPass = closer
         ? { ...p, startMs: prev.startMs, endMs: Math.max(prev.endMs, p.endMs) }
@@ -89,11 +90,10 @@ export function mergePasses(passes: SatPass[], gapMs = PASS_GAP_MS): SatPass[] {
       merged.illuminated =
         merged.illuminated ?? prev.illuminated ?? p.illuminated ?? null;
       merged.sampleCount = prev.sampleCount + p.sampleCount;
-      out[out.indexOf(prev)] = merged;
-      open.set(key, merged);
+      out[prevIdx] = merged;
     } else {
+      indexBySat.set(key, out.length);
       out.push(p);
-      open.set(key, p);
     }
   }
   return out.sort((a, b) => a.startMs - b.startMs);

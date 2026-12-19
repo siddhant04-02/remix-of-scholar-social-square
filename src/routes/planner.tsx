@@ -40,9 +40,14 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  getSessionSnapshots,
-  saveTargetSnapshot,
+  buildSessionCacheKey,
+  reconcileSessionSnapshots,
+  saveTargetSnapshotWithResult,
+  saveWindowTaskStateWithResult,
+  type CacheHealthState,
   type SessionSnapshotSummary,
+  type SessionTaskSummary,
+  type StorageWriteResult,
 } from "@/lib/orbitguard/cache";
 import { generateDemoPasses } from "@/lib/orbitguard/demo";
 import { assemblePlan } from "@/lib/orbitguard/plan";
@@ -53,6 +58,12 @@ import {
   type Progress as RunProgress,
   type TargetRunState,
 } from "@/lib/orbitguard/predict";
+import {
+  classifyRefreshOutcome,
+  formatTargetWindowCount,
+  getGenerateButtonState,
+  selectTargetsForRefresh,
+} from "@/lib/orbitguard/snapshot-status";
 import { formatDateTime, formatUtc, utcMsToJulianDate } from "@/lib/orbitguard/time";
 import { PRIORITIES, type DataSource, type Priority, type SatPass, type Target } from "@/lib/orbitguard/types";
 import {
@@ -187,19 +198,52 @@ function Planner() {
   const [runError, setRunError] = useState<string | null>(null);
   const [partialOutcome, setPartialOutcome] = useState<LiveFetchOutcome | null>(null);
   const [snapshotSummary, setSnapshotSummary] = useState<SessionSnapshotSummary | null>(null);
+  const [taskSummary, setTaskSummary] = useState<SessionTaskSummary | null>(null);
+  const [storageIssue, setStorageIssue] = useState<CacheHealthState | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const runIdRef = useRef(0);
+  const snapshotCheckIdRef = useRef(0);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
   const resolvedPreview = useMemo(() => resolveInputs(inputs), [inputs]);
+  const currentConfigKey = useMemo(
+    () =>
+      resolvedPreview.session
+        ? `${buildSessionCacheKey(resolvedPreview.session)}|${inputs.targets
+            .map((t) => `${t.id}:${t.ra}:${t.dec}`)
+            .join(",")}`
+        : "",
+    [resolvedPreview.session, inputs.targets],
+  );
+  const currentConfigKeyRef = useRef(currentConfigKey);
+  currentConfigKeyRef.current = currentConfigKey;
 
   const checkSnapshot = useCallback(async () => {
+    const checkId = ++snapshotCheckIdRef.current;
     if (!hydrated || mode !== "live" || !resolvedPreview.session) {
       setSnapshotSummary(null);
+      setTaskSummary(null);
+      setStorageIssue(null);
       return;
     }
-    const summary = await getSessionSnapshots(resolvedPreview.session, inputs.targets);
-    setSnapshotSummary(summary);
+    const reconciled = await reconcileSessionSnapshots(resolvedPreview.session, inputs.targets);
+    // Ignore stale reads superseded by a newer input change or completed refresh.
+    if (snapshotCheckIdRef.current !== checkId) return;
+    setSnapshotSummary(reconciled.snapshotSummary);
+    setTaskSummary(reconciled.taskSummary);
+    if (reconciled.writeFailures.length > 0) {
+      const first = reconciled.writeFailures[0]!;
+      setStorageIssue({
+        errorCode: first.errorCode ?? "transaction",
+        error: first.error,
+        upgradeBlocked: first.errorCode === "blocked",
+      });
+    } else if (reconciled.storageHealth.errorCode !== null) {
+      setStorageIssue(reconciled.storageHealth);
+    } else {
+      setStorageIssue(null);
+    }
   }, [hydrated, mode, resolvedPreview.session, inputs.targets]);
 
   useEffect(() => {
@@ -287,35 +331,64 @@ function Planner() {
     return session;
   };
 
-  /** Refreshes real satellite predictions from IAU CPS SatChecker and saves exact-match snapshots. */
-  const refreshSatelliteData = async (onlyTargetIds?: string[]) => {
+  /** Refreshes real satellite predictions from IAU CPS SatChecker, skipping fresh complete snapshots unless force=true, resuming saved pending tasks, and validating persistent writes. */
+  const refreshSatelliteData = async (onlyTargetIds?: string[], options?: { force?: boolean }) => {
     const session = validateSession();
     if (!session) return;
-    const targetsToFetch = onlyTargetIds
+    const force = Boolean(options?.force);
+    const requestedTargets = onlyTargetIds
       ? inputs.targets.filter((t) => onlyTargetIds.includes(t.id))
       : inputs.targets;
-    if (targetsToFetch.length === 0) return;
+    if (requestedTargets.length === 0) return;
+
+    const runId = ++runIdRef.current;
+    const isCurrentRun = () => runIdRef.current === runId;
+    const startedConfigKey = `${buildSessionCacheKey(session)}|${inputs.targets
+      .map((t) => `${t.id}:${t.ra}:${t.dec}`)
+      .join(",")}`;
+    const configStillMatches = () => currentConfigKeyRef.current === startedConfigKey;
+    const taskWriteErrors: StorageWriteResult[] = [];
 
     setRunning(true);
     setPartialOutcome(null);
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      const outcome = await fetchLivePredictions(
-        session,
-        targetsToFetch,
-        { submit, status },
-        setProgress,
-        controller.signal,
-        { deadlineMs: GLOBAL_DEADLINE_MS },
+      const preReconciled = await reconcileSessionSnapshots(session, inputs.targets);
+      if (!isCurrentRun() || controller.signal.aborted) {
+        return;
+      }
+
+      const { targetsToFetch } = selectTargetsForRefresh(
+        requestedTargets,
+        preReconciled.snapshotSummary,
+        force,
       );
 
-      for (const targetId of outcome.completedTargetIds) {
+      if (!force && targetsToFetch.length === 0) {
+        snapshotCheckIdRef.current++;
+        setSnapshotSummary(preReconciled.snapshotSummary);
+        setTaskSummary(preReconciled.taskSummary);
+        setRunError(null);
+        toast.info(
+          "All targets already have fresh cached snapshots. Use Force Refresh to re-fetch.",
+        );
+        return;
+      }
+
+      const snapshotWriteFailures: Array<{ targetName: string; result: StorageWriteResult }> = [];
+      const attemptedSnapshotTargetIds = new Set<string>();
+      let hadNonPersistentWrite = false;
+      const persistCompletedTarget = async (
+        targetId: string,
+        passes: SatPass[],
+        meta: NonNullable<LiveFetchOutcome["metaByTarget"][string]>,
+      ) => {
+        if (attemptedSnapshotTargetIds.has(targetId)) return;
         const t = inputs.targets.find((x) => x.id === targetId);
-        const passes = outcome.passesByTarget[targetId];
-        const meta = outcome.metaByTarget[targetId];
-        if (!t || !passes || !meta) continue;
-        await saveTargetSnapshot({
+        if (!t) return;
+        attemptedSnapshotTargetIds.add(targetId);
+        const writeRes = await saveTargetSnapshotWithResult({
           mode: "live",
           session,
           target: t,
@@ -323,45 +396,137 @@ function Planner() {
           totalSatellites: meta.totalSatellites,
           sampleCount: meta.sampleCount,
           retrievedAt: meta.retrievedAt,
+          ...(meta.expiresAt !== undefined ? { expiresAt: meta.expiresAt } : {}),
+          windowSec: meta.windowSec,
           apiVersion: meta.apiVersion,
           providerSource: meta.providerSource,
         });
+        if (!writeRes.ok) {
+          snapshotWriteFailures.push({ targetName: t.name, result: writeRes });
+        } else if (!writeRes.persisted) {
+          hadNonPersistentWrite = true;
+        }
+        return writeRes;
+      };
+
+      const outcome = await fetchLivePredictions(
+        session,
+        targetsToFetch,
+        { submit, status },
+        (p) => {
+          if (isCurrentRun() && !controller.signal.aborted) {
+            setProgress(p);
+          }
+        },
+        controller.signal,
+        {
+          deadlineMs: GLOBAL_DEADLINE_MS,
+          savedTasks: force ? [] : preReconciled.taskSummary.records,
+          ...(force ? {} : { windowSecByTarget: preReconciled.taskSummary.windowSecByTarget }),
+          onTaskUpdate: async (update) => {
+            const res = await saveWindowTaskStateWithResult({ mode: "live", session, ...update });
+            if (!res.ok) {
+              taskWriteErrors.push(res);
+            }
+            return res;
+          },
+          onTargetComplete: (targetId, passes, meta) =>
+            persistCompletedTarget(targetId, passes, meta),
+        },
+      );
+
+      for (const targetId of outcome.completedTargetIds) {
+        const passes = outcome.passesByTarget[targetId];
+        const meta = outcome.metaByTarget[targetId];
+        if (!passes || !meta) continue;
+        await persistCompletedTarget(targetId, passes, meta);
       }
 
-      const updatedSummary = await getSessionSnapshots(session, inputs.targets);
-      setSnapshotSummary(updatedSummary);
+      const reconciled = await reconcileSessionSnapshots(session, inputs.targets);
+      if (!isCurrentRun()) return;
 
-      if (outcome.cancelled) {
-        toast.info("Satellite data refresh cancelled");
-        return;
-      }
-
-      if (outcome.failedTargets.length > 0) {
-        setPartialOutcome(outcome);
-        const first = outcome.failedTargets[0]!;
-        setRunError(
-          outcome.timedOut
-            ? `Shared ${Math.round(GLOBAL_DEADLINE_MS / 1000)}s deadline reached. ${updatedSummary.matchedTargets} of ${inputs.targets.length} targets have real SatChecker data cached.`
-            : outcome.failedTargets.length === 1
-              ? `${first.targetName}: ${first.error}`
-              : `${outcome.failedTargets.length} targets failed (${first.targetName}: ${first.error})`,
+      // Never apply an old configuration's summary if the user edited inputs mid-refresh.
+      if (!configStillMatches()) {
+        void checkSnapshot();
+        toast.info(
+          "Settings changed during retrieval — finished windows were saved for the previous configuration.",
         );
         return;
       }
 
-      toast.success(
-        `Satellite snapshot updated for ${inputs.targets.length} target${inputs.targets.length === 1 ? "" : "s"} (${(outcome.elapsedMs / 1000).toFixed(1)}s)`,
-      );
+      // Advance snapshotCheckIdRef so any older in-flight checkSnapshot() cannot overwrite this result.
+      snapshotCheckIdRef.current++;
+      setSnapshotSummary(reconciled.snapshotSummary);
+      setTaskSummary(reconciled.taskSummary);
+
+      const notification = classifyRefreshOutcome({
+        targetCount: inputs.targets.length,
+        outcome,
+        reconciled,
+        snapshotWriteFailures,
+        taskWriteErrors,
+        hadNonPersistentWrite,
+        deadlineMs: GLOBAL_DEADLINE_MS,
+      });
+
+      if (notification.kind === "write_error") {
+        setStorageIssue({
+          errorCode: notification.blockedError ? "blocked" : "transaction",
+          error: notification.message,
+          upgradeBlocked: Boolean(notification.blockedError),
+        });
+        setRunError(notification.message);
+        toast.error(notification.message);
+        return;
+      }
+
+      if (reconciled.storageHealth.errorCode !== null) {
+        setStorageIssue(reconciled.storageHealth);
+      } else if (hadNonPersistentWrite) {
+        setStorageIssue({
+          errorCode: "unavailable",
+          error:
+            "Browser IndexedDB is unavailable — snapshots are held in memory for this tab only.",
+          upgradeBlocked: false,
+        });
+      } else {
+        setStorageIssue(null);
+      }
+
+      if (notification.kind === "cancelled_complete" || notification.kind === "cancelled") {
+        toast.info(notification.message);
+        return;
+      }
+
+      if (notification.kind === "partial_failure") {
+        setPartialOutcome(outcome);
+        setRunError(notification.message);
+        if (notification.toastMessage) {
+          toast.warning(notification.toastMessage);
+        }
+        return;
+      }
+
+      if (notification.kind === "incomplete" || notification.kind === "memory_only") {
+        if (notification.kind === "incomplete") setRunError(notification.message);
+        toast.warning(notification.message);
+        return;
+      }
+
+      toast.success(notification.message);
     } catch {
+      if (!isCurrentRun()) return;
       if (controller.signal.aborted) {
         toast.info("Satellite data refresh cancelled");
       } else {
         setRunError("Something went wrong while retrieving satellite predictions. Please try again.");
       }
     } finally {
-      setRunning(false);
-      setProgress(null);
-      abortRef.current = null;
+      if (isCurrentRun()) {
+        setRunning(false);
+        setProgress(null);
+        abortRef.current = null;
+      }
     }
   };
 
@@ -389,8 +554,25 @@ function Planner() {
       return;
     }
 
-    const summary = await getSessionSnapshots(session, targets);
-    setSnapshotSummary(summary);
+    const reconciled = await reconcileSessionSnapshots(session, targets);
+    snapshotCheckIdRef.current++;
+    setSnapshotSummary(reconciled.snapshotSummary);
+    setTaskSummary(reconciled.taskSummary);
+    if (reconciled.writeFailures.length > 0) {
+      const first = reconciled.writeFailures[0]!;
+      const msg =
+        first.errorCode === "blocked"
+          ? "Browser storage upgrade is blocked by another open OrbitGuard tab. Close other OrbitGuard tabs and retry."
+          : first.error;
+      setStorageIssue({
+        errorCode: first.errorCode ?? "transaction",
+        error: msg,
+        upgradeBlocked: first.errorCode === "blocked",
+      });
+      setRunError(msg);
+      return;
+    }
+    const summary = reconciled.snapshotSummary;
     if (summary.matchedTargets === 0) {
       setRunError(
         "No valid exact-match SatChecker snapshot is cached for these settings. Click Refresh Satellite Data first.",
@@ -443,6 +625,20 @@ function Planner() {
   const hasCompleteSnapshot = Boolean(snapshotSummary?.complete);
   const hasPartialSnapshot = Boolean(
     snapshotSummary && snapshotSummary.matchedTargets > 0 && !snapshotSummary.complete,
+  );
+  const generateBtnState = useMemo(
+    () =>
+      getGenerateButtonState({
+        mode,
+        hydrated,
+        running,
+        hasValidSession: Boolean(preview),
+        targetCount: inputs.targets.length,
+        snapshotSummary,
+        taskSummary,
+        storageIssue,
+      }),
+    [mode, hydrated, running, preview, inputs.targets.length, snapshotSummary, taskSummary, storageIssue],
   );
 
   return (
@@ -614,7 +810,7 @@ function Planner() {
                       />
                     )}
                   </Field>
-                  <Field label="Satellite data source" hint="“Any available source” is the most reliable">
+                  <Field label="Satellite data source" hint="CelesTrak is default; “Any available source” checks all catalogues">
                     {(p) => (
                       <Select value={inputs.dataSource} onValueChange={(v) => set({ dataSource: v as DataSource })}>
                         <SelectTrigger id={p.id}>
@@ -969,6 +1165,16 @@ function Planner() {
                     Complete observatory, session and target inputs to check for a cached snapshot.
                   </p>
                 )}
+                {taskSummary &&
+                  !hasCompleteSnapshot &&
+                  (taskSummary.pendingTasks.length > 0 || taskSummary.completedWindows > 0) && (
+                    <p className="mt-1.5 font-mono text-[10.5px] leading-relaxed text-muted-foreground">
+                      Saved windows: {taskSummary.completedWindows}/{taskSummary.totalExpectedWindows}
+                      {taskSummary.pendingTasks.length > 0
+                        ? ` · ${taskSummary.pendingTasks.length} pending task${taskSummary.pendingTasks.length === 1 ? "" : "s"} ready to resume`
+                        : ""}
+                    </p>
+                  )}
               </div>
             )}
 
@@ -980,16 +1186,30 @@ function Planner() {
 
             <div className="mt-3 flex flex-col gap-2">
               {mode === "live" && (
-                <Button
-                  size="lg"
-                  variant={hasCompleteSnapshot ? "outline" : "default"}
-                  className="w-full"
-                  onClick={() => void refreshSatelliteData()}
-                  disabled={running || !hydrated}
-                >
-                  {running && progress ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                  Refresh Satellite Data
-                </Button>
+                <>
+                  <Button
+                    size="lg"
+                    variant={hasCompleteSnapshot ? "outline" : "default"}
+                    className="w-full"
+                    onClick={() => void refreshSatelliteData()}
+                    disabled={running || !hydrated}
+                  >
+                    {running && progress ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                    Refresh Satellite Data
+                  </Button>
+                  {(hasCompleteSnapshot || hasPartialSnapshot) && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="w-full text-xs text-muted-foreground hover:text-foreground"
+                      onClick={() => void refreshSatelliteData(undefined, { force: true })}
+                      disabled={running || !hydrated}
+                    >
+                      <RefreshCw className="size-3.5" />
+                      Force Refresh
+                    </Button>
+                  )}
+                </>
               )}
 
               <Button
@@ -997,11 +1217,21 @@ function Planner() {
                 className="w-full"
                 variant={mode === "demo" || hasCompleteSnapshot ? "default" : "outline"}
                 onClick={() => void generateNightPlan(false)}
-                disabled={running || !hydrated || (mode === "live" && !hasCompleteSnapshot)}
+                disabled={generateBtnState.disabled}
               >
                 {running && !progress ? <Loader2 className="animate-spin" /> : <Sparkles />}
                 {mode === "demo" ? "Generate Demo Plan" : "Generate Night Plan"}
               </Button>
+              {generateBtnState.reason && (
+                <p
+                  className={cn(
+                    "text-[11px] leading-relaxed",
+                    generateBtnState.isError ? "text-destructive" : "text-muted-foreground",
+                  )}
+                >
+                  {generateBtnState.reason}
+                </p>
+              )}
             </div>
 
             {/* Transparent Plan Generation Progress Monitor */}
@@ -1069,6 +1299,7 @@ function Planner() {
                           <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] text-muted-foreground">
                             <span>
                               Sub {tp.jobsSubmitted}/{tp.jobsTotal}
+                              {tp.resumedJobs > 0 ? ` (${tp.resumedJobs} resumed)` : ""}
                               {tp.upstreamStatus
                                 ? ` · ${tp.upstreamStatus}${tp.progressPct !== null ? ` ${tp.progressPct}%` : ""}`
                                 : ""}
@@ -1109,12 +1340,23 @@ function Planner() {
                   <p className="break-words text-xs">{runError}</p>
                   {partialOutcome && partialOutcome.failedTargets.length > 0 && (
                     <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs">
-                      {partialOutcome.failedTargets.map((ft) => (
-                        <li key={ft.targetId}>
-                          <span className="font-medium">{ft.targetName}:</span>{" "}
-                          {ft.timedOut ? "timed out" : ft.error}
-                        </li>
-                      ))}
+                      {partialOutcome.failedTargets.map((ft) => {
+                        const counts = formatTargetWindowCount(
+                          taskSummary,
+                          ft.targetId,
+                          ft.completedWindows,
+                          ft.totalWindows,
+                        );
+                        return (
+                          <li key={ft.targetId}>
+                            <span className="font-medium">{ft.targetName}:</span>{" "}
+                            {ft.timedOut ? "timed out" : ft.error}
+                            {counts.total > 1
+                              ? ` (${counts.completed}/${counts.total} windows saved)`
+                              : ""}
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                   <div className="mt-3 flex flex-col gap-2">
@@ -1126,7 +1368,10 @@ function Planner() {
                         onClick={() => void refreshSatelliteData(snapshotSummary.missingTargetIds)}
                         disabled={running}
                       >
-                        <RefreshCw /> Retry missing targets ({snapshotSummary.missingTargetIds.length})
+                        <RefreshCw />{" "}
+                        {taskSummary && taskSummary.pendingTasks.length > 0
+                          ? `Resume pending tasks (${taskSummary.pendingTasks.length})`
+                          : `Retry missing targets (${snapshotSummary.missingTargetIds.length})`}
                       </Button>
                     )}
                     {hasPartialSnapshot && (

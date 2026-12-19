@@ -186,3 +186,122 @@ describe("astronomy memoisation", () => {
     }
   });
 });
+
+describe("persistent window task store", () => {
+  it("persists and validates exact parameters for pending and completed window tasks", async () => {
+    const {
+      deleteWindowTaskState,
+      getSessionTaskStates,
+      getWindowTaskState,
+      PENDING_TASK_TTL_MS,
+      saveWindowTaskState,
+    } = await import("@/lib/orbitguard/cache");
+
+    const taskId = "44444444-4444-4444-4444-444444444444";
+    const saved = await saveWindowTaskState({
+      mode: "live",
+      session: { ...session, dataSource: "celestrak" },
+      target,
+      windowStartMs: T0,
+      durationSec: 1800,
+      taskId,
+      status: "pending",
+      upstreamStatus: "PENDING",
+      submittedAt: T0,
+      updatedAt: T0,
+    });
+    expect(saved).toBe(true);
+
+    const celestrakSession = { ...session, dataSource: "celestrak" as const };
+    const hit = await getWindowTaskState(celestrakSession, target, T0, 1800, T0 + 1000);
+    expect(hit).toMatchObject({ taskId, status: "pending", upstreamStatus: "PENDING" });
+
+    // Mismatched config must miss.
+    expect(await getWindowTaskState({ ...celestrakSession, dataSource: "any" }, target, T0, 1800, T0 + 1000)).toBeNull();
+    expect(await getWindowTaskState({ ...celestrakSession, fovRadius: 2 }, target, T0, 1800, T0 + 1000)).toBeNull();
+    expect(await getWindowTaskState({ ...celestrakSession, latitude: 33 }, target, T0, 1800, T0 + 1000)).toBeNull();
+    expect(await getWindowTaskState(celestrakSession, { ...target, ra: 11 }, T0, 1800, T0 + 1000)).toBeNull();
+    expect(await getWindowTaskState(celestrakSession, target, T0 + 1800_000, 1800, T0 + 1000)).toBeNull();
+
+    // Pending tasks expire after PENDING_TASK_TTL_MS.
+    expect(await getWindowTaskState(celestrakSession, target, T0, 1800, T0 + PENDING_TASK_TTL_MS - 1)).not.toBeNull();
+    expect(await getWindowTaskState(celestrakSession, target, T0, 1800, T0 + PENDING_TASK_TTL_MS)).toBeNull();
+
+    // Re-save and verify deleteWindowTaskState clears it.
+    await saveWindowTaskState({
+      mode: "live",
+      session: celestrakSession,
+      target,
+      windowStartMs: T0,
+      durationSec: 1800,
+      taskId,
+      status: "pending",
+      submittedAt: T0,
+      updatedAt: T0,
+    });
+    const summaryBefore = await getSessionTaskStates(celestrakSession, [target], T0 + 1000);
+    expect(summaryBefore.pendingTasks).toHaveLength(1);
+    expect(summaryBefore.totalExpectedWindows).toBe(2);
+    await deleteWindowTaskState(celestrakSession, target, T0, 1800);
+    const summaryAfter = await getSessionTaskStates(celestrakSession, [target], T0 + 1000);
+    expect(summaryAfter.pendingTasks).toHaveLength(0);
+  });
+
+  it("keeps partial completed windows separate from complete target_snapshots and rejects demo/synthetic data", async () => {
+    const { getSessionTaskStates, saveWindowTaskState } = await import("@/lib/orbitguard/cache");
+
+    const demoSaved = await saveWindowTaskState({
+      mode: "demo",
+      session,
+      target,
+      windowStartMs: T0,
+      durationSec: 1800,
+      taskId: null,
+      status: "completed",
+      passes: [realPass],
+      retrievedAt: T0,
+    });
+    expect(demoSaved).toBe(false);
+
+    const syntheticSaved = await saveWindowTaskState({
+      mode: "live",
+      session,
+      target,
+      windowStartMs: T0,
+      durationSec: 1800,
+      taskId: null,
+      status: "completed",
+      passes: generateDemoPasses(target, session),
+      retrievedAt: T0,
+    });
+    expect(syntheticSaved).toBe(false);
+
+    // Save 1 of 4 windows as completed live data — must NOT create a complete target snapshot.
+    const liveSaved = await saveWindowTaskState({
+      mode: "live",
+      session,
+      target,
+      windowStartMs: T0,
+      durationSec: 3600,
+      taskId: "55555555-5555-5555-5555-555555555555",
+      status: "completed",
+      passes: [realPass],
+      totalSatellites: 1,
+      sampleCount: 9,
+      retrievedAt: T0,
+    });
+    expect(liveSaved).toBe(true);
+
+    const taskSummary = await getSessionTaskStates(session, [target], T0 + 1000);
+    expect(taskSummary.completedWindows).toBe(1);
+    expect(taskSummary.totalExpectedWindows).toBe(2);
+
+    const snapSummary = await getSessionSnapshots(session, [target], T0 + 1000);
+    expect(snapSummary.matchedTargets).toBe(0);
+    expect(snapSummary.complete).toBe(false);
+
+    // Completed window data expires after SNAPSHOT_TTL_MS.
+    const expiredSummary = await getSessionTaskStates(session, [target], T0 + SNAPSHOT_TTL_MS);
+    expect(expiredSummary.completedWindows).toBe(0);
+  });
+});

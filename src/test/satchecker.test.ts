@@ -61,7 +61,7 @@ describe("SatChecker submission", () => {
   it("uses the documented URL and preserves every request parameter", async () => {
     fetchMock.mockResolvedValue(jsonResponse({ status: "PENDING", task_id: TASK_ID }));
 
-    await expect(submitFovTask(request)).resolves.toEqual({ ok: true, taskId: TASK_ID });
+    await expect(submitFovTask(request)).resolves.toMatchObject({ ok: true, taskId: TASK_ID });
 
     const rawUrl = fetchMock.mock.calls[0]?.[0];
     expect(typeof rawUrl).toBe("string");
@@ -87,7 +87,11 @@ describe("SatChecker submission", () => {
 
   it("returns the provider error for a rejected request", async () => {
     fetchMock.mockResolvedValue(jsonResponse({ message: "Invalid observation window" }, 400));
-    await expect(submitFovTask(request)).resolves.toEqual({ ok: false, error: "Invalid observation window" });
+    await expect(submitFovTask(request)).resolves.toMatchObject({
+      ok: false,
+      error: "Invalid observation window",
+      errorKind: "upstream",
+    });
   });
 
   it("rejects a successful HTTP response that has no task id", async () => {
@@ -109,9 +113,10 @@ describe("SatChecker submission", () => {
     const err = new Error("Timed out");
     err.name = "TimeoutError";
     fetchMock.mockRejectedValue(err);
-    await expect(submitFovTask(request)).resolves.toEqual({
+    await expect(submitFovTask(request)).resolves.toMatchObject({
       ok: false,
       error: "SatChecker did not answer in time.",
+      errorKind: "timeout",
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     warnSpy.mockRestore();
@@ -127,7 +132,7 @@ describe("SatChecker submission", () => {
       .mockResolvedValueOnce(jsonResponse({ status: "PENDING", task_id: TASK_ID }));
     await expect(
       getJson("https://satchecker.cps.iau.org/test", { retries: 1, retryDelayMs: 0 }),
-    ).resolves.toEqual({ status: 200, body: { status: "PENDING", task_id: TASK_ID } });
+    ).resolves.toMatchObject({ status: 200, body: { status: "PENDING", task_id: TASK_ID } });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     warnSpy.mockRestore();
   });
@@ -187,7 +192,12 @@ describe("SatChecker task results", () => {
 
   it("rejects an invalid task id before making a network request", async () => {
     const result = await fetchFovTask("not-a-valid-id/../../secret", 2);
-    expect(result).toEqual({ state: "failed", error: "Invalid SatChecker task identifier." });
+    expect(result).toEqual({
+      state: "failed",
+      error: "Invalid SatChecker task identifier.",
+      errorKind: "unavailable",
+      taskUnavailable: true,
+    });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -195,16 +205,17 @@ describe("SatChecker task results", () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ status: "PENDING" }))
       .mockResolvedValueOnce(jsonResponse({ status: "FAILURE", message: "Orbital propagation failed" }, 200));
-    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({
+    await expect(fetchFovTask(TASK_ID, 2)).resolves.toMatchObject({
       state: "pending",
       upstreamStatus: "PENDING",
       progressPct: null,
       message: null,
     });
-    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({
+    await expect(fetchFovTask(TASK_ID, 2)).resolves.toMatchObject({
       state: "failed",
       upstreamStatus: "FAILURE",
       error: "Orbital propagation failed",
+      errorKind: "upstream",
     });
   });
 
@@ -212,13 +223,13 @@ describe("SatChecker task results", () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ status: "PROGRESS", progress: 0.45 }))
       .mockResolvedValueOnce(jsonResponse({ task_status: "PROGRESS", meta: { current: 3, total: 4, status: "Propagating" } }));
-    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({
+    await expect(fetchFovTask(TASK_ID, 2)).resolves.toMatchObject({
       state: "pending",
       upstreamStatus: "PROGRESS",
       progressPct: 45,
       message: null,
     });
-    await expect(fetchFovTask(TASK_ID, 2)).resolves.toEqual({
+    await expect(fetchFovTask(TASK_ID, 2)).resolves.toMatchObject({
       state: "pending",
       upstreamStatus: "PROGRESS",
       progressPct: 75,
@@ -273,6 +284,46 @@ describe("SatChecker task results", () => {
     fetchMock.mockResolvedValue(jsonResponse({ status: "SOMETHING_NEW" }));
     const result = await fetchFovTask(TASK_ID, 2);
     expect(result.state).toBe("failed");
-    if (result.state === "failed") expect(result.error).toMatch(/unknown task state/);
+    if (result.state === "failed") {
+      expect(result.error).toMatch(/unknown task state/);
+      expect(result.errorKind).toBe("upstream");
+    }
   });
+
+  it("marks HTTP 404 and 410 task-status responses as unavailable/expired", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ message: "Task not found" }, 404))
+      .mockResolvedValueOnce(jsonResponse({ message: "Task expired" }, 410));
+
+    const r404 = await fetchFovTask(TASK_ID, 2);
+    expect(r404).toMatchObject({ state: "failed", errorKind: "unavailable", taskUnavailable: true });
+
+    const r410 = await fetchFovTask(TASK_ID, 2);
+    expect(r410).toMatchObject({ state: "failed", errorKind: "unavailable", taskUnavailable: true });
+  });
+
+  it("classifies poll timeouts as errorKind timeout", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const err = new Error("Timed out");
+    err.name = "TimeoutError";
+    fetchMock.mockRejectedValueOnce(err);
+
+    const res = await fetchFovTask(TASK_ID, 2);
+    expect(res).toMatchObject({
+      state: "failed",
+      error: "SatChecker did not answer in time.",
+      errorKind: "timeout",
+    });
+    warnSpy.mockRestore();
+  });
+
+  it.each(["celestrak", "spacetrack", "any"] as const)(
+    "forwards data_source=%s explicitly to /fov/satellite-passes/",
+    async (dataSource) => {
+      fetchMock.mockResolvedValueOnce(jsonResponse({ status: "PENDING", task_id: TASK_ID }));
+      await submitFovTask({ ...request, dataSource });
+      const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
+      expect(url.searchParams.get("data_source")).toBe(dataSource);
+    },
+  );
 });

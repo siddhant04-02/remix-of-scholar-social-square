@@ -168,7 +168,22 @@ export interface FovRequest {
   dataSource: "any" | "celestrak" | "spacetrack";
 }
 
-export type SubmitResult = { ok: true; taskId: string } | { ok: false; error: string };
+export interface RpcTimingMetrics {
+  requestMs?: number;
+  parseMs?: number;
+  payloadBytes?: number;
+}
+
+export type TaskErrorKind =
+  | "timeout"
+  | "upstream"
+  | "network"
+  | "unavailable"
+  | "too_many_results";
+
+export type SubmitResult =
+  | { ok: true; taskId: string; metrics?: RpcTimingMetrics }
+  | { ok: false; error: string; errorKind?: TaskErrorKind; metrics?: RpcTimingMetrics };
 
 export type StatusResult =
   | {
@@ -176,8 +191,16 @@ export type StatusResult =
       upstreamStatus?: string;
       progressPct?: number | null;
       message?: string | null;
+      metrics?: RpcTimingMetrics;
     }
-  | { state: "failed"; error: string; upstreamStatus?: string }
+  | {
+      state: "failed";
+      error: string;
+      upstreamStatus?: string;
+      errorKind?: TaskErrorKind;
+      taskUnavailable?: boolean;
+      metrics?: RpcTimingMetrics;
+    }
   | {
       state: "success";
       passes: SatPass[];
@@ -186,5 +209,6 @@ export type StatusResult =
       retrievedAt: number;
       apiVersion?: string | null;
       providerSource?: string | null;
+      metrics?: RpcTimingMetrics;
     };
 

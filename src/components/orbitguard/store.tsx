@@ -20,7 +20,7 @@ export const DEFAULT_INPUTS: PlannerInputs = {
   endTime: "22:30",
   endsNextDay: false,
   minAltitude: "30",
-  dataSource: "any",
+  dataSource: "celestrak",
   telescopeName: "",
   fovRadius: "0.5",
   bufferMin: "0",
@@ -38,7 +38,13 @@ interface Store {
   setMode: (mode: Mode) => void;
 }
 
-const Ctx = createContext<Store | null>(null);
+const STORE_CTX_KEY = Symbol.for("orbitguard.store.context.v1");
+type GlobalWithOrbitGuardCtx = typeof globalThis & {
+  [STORE_CTX_KEY]?: ReturnType<typeof createContext<Store | null>>;
+};
+const globalStore = globalThis as GlobalWithOrbitGuardCtx;
+// Keep one Context identity if Vite re-evaluates store.tsx with a ?t= query string.
+const Ctx = (globalStore[STORE_CTX_KEY] ??= createContext<Store | null>(null));
 
 function read<T>(key: string): T | null {
   try {

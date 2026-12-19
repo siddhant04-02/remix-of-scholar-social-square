@@ -1,6 +1,12 @@
 import { groupSamplesIntoPasses, type PositionSample } from "./orbitguard/passes";
 import { parseUtcString } from "./orbitguard/time";
-import type { FovRequest, SatPass, StatusResult, SubmitResult } from "./orbitguard/types";
+import type {
+  FovRequest,
+  RpcTimingMetrics,
+  SatPass,
+  StatusResult,
+  SubmitResult,
+} from "./orbitguard/types";
 
 const BASE = "https://satchecker.cps.iau.org";
 // Keep each server-function RPC comfortably above SatChecker's ~27s payload time
@@ -25,19 +31,43 @@ function describe(body: unknown, status: number): string {
   return `SatChecker answered with status ${status}.`;
 }
 
+function isTooManyResultsError(status: number, message: string, allowAnyStatus = false): boolean {
+  return (
+    (allowAnyStatus || status === 400) &&
+    /too many results|result limit|exceed.*limit|shorter (?:time|duration)|reduce.*duration/i.test(
+      message,
+    )
+  );
+}
+
+function measurePayloadBytes(body: unknown): number {
+  if (body === null || body === undefined) return 0;
+  try {
+    const json = JSON.stringify(body);
+    return typeof TextEncoder !== "undefined" ? new TextEncoder().encode(json).length : json.length;
+  } catch {
+    return 0;
+  }
+}
+
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export async function getJson(
   url: string,
   options: { retries?: number; retryDelayMs?: number; signal?: AbortSignal } = {},
-): Promise<{ status: number; body: unknown } | { error: string; aborted?: boolean }> {
+): Promise<
+  | { status: number; body: unknown; requestMs?: number; contentLengthBytes?: number }
+  | { error: string; aborted?: boolean; errorKind?: "timeout" | "network"; requestMs?: number }
+> {
   const retries = options.retries ?? 0;
   const retryDelayMs = options.retryDelayMs ?? RETRY_DELAY_MS;
   let lastError = "SatChecker could not be reached.";
+  let lastErrorKind: "timeout" | "network" = "network";
 
+  const reqStart = Date.now();
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (options.signal?.aborted) {
-      return { error: "Cancelled.", aborted: true };
+      return { error: "Cancelled.", aborted: true, requestMs: Date.now() - reqStart };
     }
     try {
       const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -59,16 +89,26 @@ export async function getJson(
         if (retryDelayMs > 0) await delay(retryDelayMs * (attempt + 1));
         continue;
       }
-      return { status: res.status, body };
+      const rawLen = res.headers?.get?.("content-length");
+      const parsedLen = rawLen ? Number.parseInt(rawLen, 10) : NaN;
+      const contentLengthBytes =
+        Number.isFinite(parsedLen) && parsedLen >= 0 ? parsedLen : undefined;
+      return {
+        status: res.status,
+        body,
+        requestMs: Date.now() - reqStart,
+        ...(contentLengthBytes !== undefined ? { contentLengthBytes } : {}),
+      };
     } catch (err) {
       if (options.signal?.aborted) {
-        return { error: "Cancelled.", aborted: true };
+        return { error: "Cancelled.", aborted: true, requestMs: Date.now() - reqStart };
       }
       const timedOut =
         err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
       lastError = timedOut
         ? "SatChecker did not answer in time."
         : "SatChecker could not be reached.";
+      lastErrorKind = timedOut ? "timeout" : "network";
       console.warn(
         `SatChecker request ${timedOut ? "timed out" : "failed"} (attempt ${attempt + 1}/${retries + 1}):`,
         err instanceof Error ? err.message : String(err),
@@ -80,7 +120,7 @@ export async function getJson(
     }
   }
 
-  return { error: lastError };
+  return { error: lastError, errorKind: lastErrorKind, requestMs: Date.now() - reqStart };
 }
 
 export async function submitFovTask(p: FovRequest): Promise<SubmitResult> {
@@ -101,12 +141,34 @@ export async function submitFovTask(p: FovRequest): Promise<SubmitResult> {
     async: "true",
   });
   const r = await getJson(`${BASE}/fov/satellite-passes/?${q.toString()}`);
-  if ("error" in r) return { ok: false, error: r.error };
-  if (r.status < 200 || r.status >= 300) return { ok: false, error: describe(r.body, r.status) };
-  if (isObj(r.body) && typeof r.body["task_id"] === "string" && TASK_ID_RE.test(r.body["task_id"])) {
-    return { ok: true, taskId: r.body["task_id"] };
+  const metrics: RpcTimingMetrics | undefined =
+    r.requestMs !== undefined ? { requestMs: r.requestMs } : undefined;
+  if ("error" in r) {
+    return {
+      ok: false,
+      error: r.error,
+      ...(r.errorKind ? { errorKind: r.errorKind } : {}),
+      ...(metrics ? { metrics } : {}),
+    };
   }
-  return { ok: false, error: "SatChecker returned a response OrbitGuard could not read." };
+  if (r.status < 200 || r.status >= 300) {
+    const msg = describe(r.body, r.status);
+    return {
+      ok: false,
+      error: msg,
+      errorKind: isTooManyResultsError(r.status, msg) ? "too_many_results" : "upstream",
+      ...(metrics ? { metrics } : {}),
+    };
+  }
+  if (isObj(r.body) && typeof r.body["task_id"] === "string" && TASK_ID_RE.test(r.body["task_id"])) {
+    return { ok: true, taskId: r.body["task_id"], ...(metrics ? { metrics } : {}) };
+  }
+  return {
+    ok: false,
+    error: "SatChecker returned a response OrbitGuard could not read.",
+    errorKind: "upstream",
+    ...(metrics ? { metrics } : {}),
+  };
 }
 
 function extractProgressPct(body: Json): number | null {
@@ -264,13 +326,49 @@ function parseSatellites(
 
 export async function fetchFovTask(taskId: string, fovRadius: number): Promise<StatusResult> {
   if (!TASK_ID_RE.test(taskId)) {
-    return { state: "failed", error: "Invalid SatChecker task identifier." };
+    return {
+      state: "failed",
+      error: "Invalid SatChecker task identifier.",
+      errorKind: "unavailable",
+      taskUnavailable: true,
+    };
   }
   const r = await getJson(`${BASE}/fov/task-status/${encodeURIComponent(taskId)}`);
-  if ("error" in r) return { state: "failed", error: r.error };
-  if (r.status < 200 || r.status >= 300) return { state: "failed", error: describe(r.body, r.status) };
+  const baseMetrics: RpcTimingMetrics | undefined =
+    r.requestMs !== undefined ? { requestMs: r.requestMs } : undefined;
+  if ("error" in r) {
+    return {
+      state: "failed",
+      error: r.error,
+      errorKind: r.errorKind ?? "network",
+      ...(baseMetrics ? { metrics: baseMetrics } : {}),
+    };
+  }
+  if (r.status === 404 || r.status === 410) {
+    return {
+      state: "failed",
+      error: "Saved SatChecker task expired or is no longer available.",
+      errorKind: "unavailable",
+      taskUnavailable: true,
+      ...(baseMetrics ? { metrics: baseMetrics } : {}),
+    };
+  }
+  if (r.status < 200 || r.status >= 300) {
+    const msg = describe(r.body, r.status);
+    return {
+      state: "failed",
+      error: msg,
+      errorKind: isTooManyResultsError(r.status, msg) ? "too_many_results" : "upstream",
+      ...(baseMetrics ? { metrics: baseMetrics } : {}),
+    };
+  }
   if (!isObj(r.body)) {
-    return { state: "failed", error: "SatChecker returned a response OrbitGuard could not read." };
+    return {
+      state: "failed",
+      error: "SatChecker returned a response OrbitGuard could not read.",
+      errorKind: "upstream",
+      ...(baseMetrics ? { metrics: baseMetrics } : {}),
+    };
   }
   const status = String(r.body["status"] ?? r.body["task_status"] ?? "").toUpperCase();
   if (
@@ -290,6 +388,7 @@ export async function fetchFovTask(taskId: string, fovRadius: number): Promise<S
       upstreamStatus: status,
       progressPct,
       message,
+      ...(baseMetrics ? { metrics: baseMetrics } : {}),
     };
   }
   if (status === "SUCCESS") {
@@ -299,12 +398,26 @@ export async function fetchFovTask(taskId: string, fovRadius: number): Promise<S
         : r.body["result"] !== undefined
           ? r.body["result"]
           : null;
+    const payloadBytes =
+      r.contentLengthBytes !== undefined
+        ? r.contentLengthBytes
+        : process.env["NODE_ENV"] !== "production"
+          ? measurePayloadBytes(r.body)
+          : 0;
+    const parseStart = Date.now();
     const parsed = parseSatellites(payload, fovRadius);
+    const parseMs = Date.now() - parseStart;
+    const successMetrics: RpcTimingMetrics = {
+      ...(baseMetrics ?? {}),
+      parseMs,
+      payloadBytes,
+    };
     if (!parsed) {
       return {
         state: "failed",
         upstreamStatus: status,
         error: "SatChecker returned invalid satellite prediction data. No plan was created; please try again.",
+        metrics: successMetrics,
       };
     }
     return {
@@ -315,17 +428,27 @@ export async function fetchFovTask(taskId: string, fovRadius: number): Promise<S
       retrievedAt: Date.now(),
       apiVersion: strOrNull(r.body["version"]),
       providerSource: strOrNull(r.body["source"]),
+      metrics: successMetrics,
     };
   }
   if (status === "FAILURE" || status === "FAILED" || status === "REVOKED" || status === "CANCELLED") {
-    return { state: "failed", upstreamStatus: status, error: describe(r.body, r.status) };
+    const msg = describe(r.body, r.status);
+    return {
+      state: "failed",
+      upstreamStatus: status,
+      error: msg,
+      errorKind: isTooManyResultsError(r.status, msg, true) ? "too_many_results" : "upstream",
+      ...(baseMetrics ? { metrics: baseMetrics } : {}),
+    };
   }
   return {
     state: "failed",
     ...(status ? { upstreamStatus: status } : {}),
+    errorKind: "upstream",
     error: status
       ? `SatChecker returned the unknown task state “${status}”. Please try again.`
       : "SatChecker returned no task state. Please try again.",
+    ...(baseMetrics ? { metrics: baseMetrics } : {}),
   };
 }
 

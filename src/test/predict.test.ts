@@ -196,7 +196,7 @@ describe("live prediction orchestration", () => {
     await vi.runAllTimersAsync();
     const outcome = await promise;
 
-    // All 5 submitted before polling completed
+    // All 5 submitted (bounded to <= 4 concurrent active) before polling completed
     expect(submitOrder).toHaveLength(5);
     expect(maxSeen).toBeLessThanOrEqual(4);
     expect(outcome.stats.maxActiveRequests).toBeLessThanOrEqual(4);
@@ -229,5 +229,464 @@ describe("live prediction orchestration", () => {
     const outcome = await promise;
     expect(outcome.cancelled).toBe(true);
     expect(outcome.completedTargetIds).toEqual([]);
+  });
+
+  it("uses 300s global deadline and 3s-to-10s adaptive polling defaults", async () => {
+    const { GLOBAL_DEADLINE_MS, INITIAL_POLL_MS, MAX_POLL_INTERVAL_MS } = await import("@/lib/orbitguard/predict");
+    expect(GLOBAL_DEADLINE_MS).toBe(300_000);
+    expect(INITIAL_POLL_MS).toBe(3_000);
+    expect(MAX_POLL_INTERVAL_MS).toBe(10_000);
+  });
+
+  it("forwards dataSource=celestrak explicitly on submit", async () => {
+    const submit = vi.fn<PredictApi["submit"]>().mockResolvedValue({ ok: true, taskId: "acee1417-2d11-4101-bdda-e3c21f091c3d" });
+    const status = vi.fn<PredictApi["status"]>().mockResolvedValue({
+      state: "success",
+      passes: [pass],
+      totalSatellites: 1,
+      sampleCount: 9,
+      retrievedAt: T0,
+    });
+
+    const promise = fetchLivePasses(
+      { ...session, dataSource: "celestrak" },
+      [target],
+      { submit, status },
+      () => {},
+      new AbortController().signal,
+      { initialPollMs: 10 },
+    );
+    await vi.runAllTimersAsync();
+    await promise;
+    expect(submit.mock.calls[0]?.[0].data.dataSource).toBe("celestrak");
+  });
+
+  it("prevents duplicate concurrent polling of the same taskId across multiple workers", async () => {
+    const { fetchLivePredictions } = await import("@/lib/orbitguard/predict");
+    const taskA = "11111111-1111-1111-1111-111111111111";
+    const taskB = "22222222-2222-2222-2222-222222222222";
+    const multiSession: ResolvedSession = { ...session, sessionEndMs: T0 + 120 * 60_000 };
+    let submitCount = 0;
+    const submit = vi.fn<PredictApi["submit"]>().mockImplementation(async () => {
+      submitCount++;
+      return { ok: true, taskId: submitCount === 1 ? taskA : taskB };
+    });
+
+    const activeByTask = new Map<string, number>();
+    let maxSeenPerTask = 0;
+    let pollsA = 0;
+    let pollsB = 0;
+
+    const status = vi.fn<PredictApi["status"]>().mockImplementation(async ({ data }) => {
+      const next = (activeByTask.get(data.taskId) ?? 0) + 1;
+      activeByTask.set(data.taskId, next);
+      maxSeenPerTask = Math.max(maxSeenPerTask, next);
+
+      await new Promise((r) => setTimeout(r, 250));
+
+      activeByTask.set(data.taskId, (activeByTask.get(data.taskId) ?? 1) - 1);
+      if (data.taskId === taskA) {
+        pollsA++;
+        return pollsA < 3
+          ? { state: "pending", upstreamStatus: "PENDING" }
+          : { state: "success", passes: [pass], totalSatellites: 1, sampleCount: 9, retrievedAt: T0 };
+      }
+      pollsB++;
+      return pollsB < 3
+        ? { state: "pending", upstreamStatus: "PROGRESS", progressPct: 50 }
+        : { state: "success", passes: [], totalSatellites: 0, sampleCount: 0, retrievedAt: T0 };
+    });
+
+    const promise = fetchLivePredictions(
+      multiSession,
+      [target],
+      { submit, status },
+      () => {},
+      new AbortController().signal,
+      { concurrency: 4, initialPollMs: 50, maxPollIntervalMs: 100 },
+    );
+    await vi.runAllTimersAsync();
+    const outcome = await promise;
+
+    expect(maxSeenPerTask).toBe(1);
+    expect(outcome.stats.maxConcurrentPerTaskId).toBe(1);
+    expect(outcome.completedTargetIds).toEqual(["m31"]);
+    expect(pollsA).toBe(3);
+    expect(pollsB).toBe(3);
+  });
+
+  it("resumes saved pending tasks without duplicate submits and reuses fresh completed windows", async () => {
+    const { fetchLivePredictions } = await import("@/lib/orbitguard/predict");
+    const { buildSessionCacheKey, buildTargetCacheKey, buildWindowTaskCacheKey } = await import("@/lib/orbitguard/cache");
+    const twoWindowSession: ResolvedSession = { ...session, sessionEndMs: T0 + 60 * 60_000, dataSource: "celestrak" };
+    const now = Date.now();
+    const baseParams = {
+      latitude: twoWindowSession.latitude,
+      longitude: twoWindowSession.longitude,
+      elevation: twoWindowSession.elevation,
+      sessionStartMs: twoWindowSession.sessionStartMs,
+      sessionEndMs: twoWindowSession.sessionEndMs,
+      fovRadius: twoWindowSession.fovRadius,
+      dataSource: twoWindowSession.dataSource,
+      ra: target.ra,
+      dec: target.dec,
+      illuminatedOnly: true as const,
+      beforeOnly: true as const,
+      groupBy: "satellite" as const,
+      windowSec: 1800,
+    };
+    const pendingTaskId = "33333333-3333-3333-3333-333333333333";
+    const savedTasks = [
+      {
+        key: buildWindowTaskCacheKey(twoWindowSession, target, T0, 1800, 1800),
+        mode: "live" as const,
+        sessionKey: buildSessionCacheKey(twoWindowSession, 1800),
+        targetKey: buildTargetCacheKey(twoWindowSession, target, 1800),
+        targetId: target.id,
+        targetName: target.name,
+        windowStartMs: T0,
+        durationSec: 1800,
+        params: baseParams,
+        taskId: "completed-task-1",
+        status: "completed" as const,
+        upstreamStatus: "SUCCESS",
+        progressPct: 100,
+        submittedAt: now - 5_000,
+        updatedAt: now - 1_000,
+        expiresAt: now + 60_000,
+        lastError: null,
+        passes: [pass],
+        totalSatellites: 1,
+        sampleCount: 9,
+        retrievedAt: now - 1_000,
+      },
+      {
+        key: buildWindowTaskCacheKey(twoWindowSession, target, T0 + 30 * 60_000, 1800, 1800),
+        mode: "live" as const,
+        sessionKey: buildSessionCacheKey(twoWindowSession, 1800),
+        targetKey: buildTargetCacheKey(twoWindowSession, target, 1800),
+        targetId: target.id,
+        targetName: target.name,
+        windowStartMs: T0 + 30 * 60_000,
+        durationSec: 1800,
+        params: baseParams,
+        taskId: pendingTaskId,
+        status: "pending" as const,
+        upstreamStatus: "PROGRESS",
+        progressPct: 40,
+        submittedAt: now - 5_000,
+        updatedAt: now - 1_000,
+        expiresAt: now + 60_000,
+        lastError: null,
+      },
+    ];
+
+    const submit = vi.fn<PredictApi["submit"]>();
+    const status = vi.fn<PredictApi["status"]>().mockResolvedValue({
+      state: "success",
+      passes: [],
+      totalSatellites: 0,
+      sampleCount: 0,
+      retrievedAt: now,
+    });
+
+    const promise = fetchLivePredictions(
+      twoWindowSession,
+      [target],
+      { submit, status },
+      () => {},
+      new AbortController().signal,
+      { savedTasks, initialPollMs: 10 },
+    );
+    await vi.runAllTimersAsync();
+    const outcome = await promise;
+
+    expect(submit).not.toHaveBeenCalled();
+    expect(status).toHaveBeenCalledTimes(1);
+    expect(status).toHaveBeenCalledWith({ data: { taskId: pendingTaskId, fovRadius: twoWindowSession.fovRadius } });
+    expect(outcome.stats.resumedJobs).toBe(2);
+    expect(outcome.completedTargetIds).toEqual(["m31"]);
+    expect(outcome.passesByTarget["m31"]).toEqual([pass]);
+  });
+
+  it("ignores mismatched saved tasks (e.g. different dataSource or fovRadius) and submits fresh tasks", async () => {
+    const { fetchLivePredictions } = await import("@/lib/orbitguard/predict");
+    const { buildSessionCacheKey, buildTargetCacheKey, buildWindowTaskCacheKey } = await import("@/lib/orbitguard/cache");
+    const now = Date.now();
+    const mismatchedSession = { ...session, dataSource: "spacetrack" as const };
+    const savedTasks = [
+      {
+        key: buildWindowTaskCacheKey(mismatchedSession, target, T0, 1200),
+        mode: "live" as const,
+        sessionKey: buildSessionCacheKey(mismatchedSession),
+        targetKey: buildTargetCacheKey(mismatchedSession, target),
+        targetId: target.id,
+        targetName: target.name,
+        windowStartMs: T0,
+        durationSec: 1200,
+        params: {
+          latitude: mismatchedSession.latitude,
+          longitude: mismatchedSession.longitude,
+          elevation: mismatchedSession.elevation,
+          sessionStartMs: mismatchedSession.sessionStartMs,
+          sessionEndMs: mismatchedSession.sessionEndMs,
+          fovRadius: mismatchedSession.fovRadius,
+          dataSource: "spacetrack" as const,
+          ra: target.ra,
+          dec: target.dec,
+          illuminatedOnly: true as const,
+          beforeOnly: true as const,
+          groupBy: "satellite" as const,
+          windowSec: 1800,
+        },
+        taskId: "wrong-source-task",
+        status: "pending" as const,
+        upstreamStatus: "PENDING",
+        progressPct: null,
+        submittedAt: now - 1000,
+        updatedAt: now - 1000,
+        expiresAt: now + 60_000,
+        lastError: null,
+      },
+    ];
+
+    const submit = vi.fn<PredictApi["submit"]>().mockResolvedValue({ ok: true, taskId: "fresh-task-id-0001" });
+    const status = vi.fn<PredictApi["status"]>().mockResolvedValue({
+      state: "success",
+      passes: [pass],
+      totalSatellites: 1,
+      sampleCount: 9,
+      retrievedAt: now,
+    });
+
+    const promise = fetchLivePredictions(
+      { ...session, dataSource: "celestrak" },
+      [target],
+      { submit, status },
+      () => {},
+      new AbortController().signal,
+      { savedTasks, initialPollMs: 10 },
+    );
+    await vi.runAllTimersAsync();
+    const outcome = await promise;
+
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(outcome.stats.resumedJobs).toBe(0);
+    expect(status).toHaveBeenCalledWith({ data: { taskId: "fresh-task-id-0001", fovRadius: session.fovRadius } });
+  });
+
+  it("preserves 7 successful windows when the 8th window fails and resumes only the 8th window", async () => {
+    const { fetchLivePredictions } = await import("@/lib/orbitguard/predict");
+    const { saveWindowTaskState, getSessionTaskStates, _clearMemorySnapshotCacheForTests } = await import("@/lib/orbitguard/cache");
+    _clearMemorySnapshotCacheForTests();
+
+    const fourHourSession: ResolvedSession = {
+      ...session,
+      sessionEndMs: T0 + 8 * 30 * 60_000,
+      dataSource: "celestrak",
+    };
+
+    const submit1 = vi.fn<PredictApi["submit"]>().mockImplementation(async ({ data }) => {
+      const idx = Math.round((data.startTimeJd - 2461384.0416666665) / (1800 / 86400));
+      return { ok: true, taskId: `win-${idx}` };
+    });
+    const status1 = vi.fn<PredictApi["status"]>().mockImplementation(async ({ data }) => {
+      if (data.taskId === "win-7") {
+        return { state: "failed", error: "Upstream propagation error", errorKind: "upstream" };
+      }
+      const idx = Number(data.taskId.split("-")[1] ?? 0);
+      return {
+        state: "success",
+        passes: [{ ...pass, noradId: 40000 + idx, startMs: T0 + idx * 30 * 60_000, endMs: T0 + idx * 30 * 60_000 + 5000 }],
+        totalSatellites: 1,
+        sampleCount: 5,
+        retrievedAt: Date.now(),
+      };
+    });
+
+    const p1 = fetchLivePredictions(
+      fourHourSession,
+      [target],
+      { submit: submit1, status: status1 },
+      () => {},
+      new AbortController().signal,
+      {
+        windowSec: 1800,
+        initialPollMs: 10,
+        onTaskUpdate: (u) => saveWindowTaskState({ mode: "live", session: fourHourSession, ...u }),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const out1 = await p1;
+
+    expect(out1.completedTargetIds).toEqual([]);
+    expect(out1.completedWindows).toBe(7);
+    expect(out1.totalWindows).toBe(8);
+    expect(out1.partialPassesByTarget["m31"]).toHaveLength(7);
+    expect(out1.failedTargets[0]).toMatchObject({
+      targetId: "m31",
+      completedWindows: 7,
+      totalWindows: 8,
+      errorKind: "upstream",
+    });
+
+    const saved = await getSessionTaskStates(fourHourSession, [target]);
+    expect(saved.completedWindows).toBe(7);
+
+    const submit2 = vi.fn<PredictApi["submit"]>().mockResolvedValue({ ok: true, taskId: "win-7-retry" });
+    const status2 = vi.fn<PredictApi["status"]>().mockResolvedValue({
+      state: "success",
+      passes: [{ ...pass, noradId: 40007, startMs: T0 + 7 * 30 * 60_000, endMs: T0 + 7 * 30 * 60_000 + 5000 }],
+      totalSatellites: 1,
+      sampleCount: 5,
+      retrievedAt: Date.now(),
+    });
+
+    const p2 = fetchLivePredictions(
+      fourHourSession,
+      [target],
+      { submit: submit2, status: status2 },
+      () => {},
+      new AbortController().signal,
+      {
+        savedTasks: saved.records,
+        initialPollMs: 10,
+        onTaskUpdate: (u) => saveWindowTaskState({ mode: "live", session: fourHourSession, ...u }),
+      },
+    );
+    await vi.runAllTimersAsync();
+    const out2 = await p2;
+
+    expect(submit2).toHaveBeenCalledTimes(1);
+    expect(status2).toHaveBeenCalledTimes(1);
+    expect(out2.completedTargetIds).toEqual(["m31"]);
+    expect(out2.passesByTarget["m31"]).toHaveLength(8);
+    expect(out2.stats.resumedJobs).toBe(7);
+  });
+
+  it("marks unavailable/expired saved task IDs explicitly so the next retry submits a fresh task", async () => {
+    const { fetchLivePredictions } = await import("@/lib/orbitguard/predict");
+    const { saveWindowTaskState, getWindowTaskState, _clearMemorySnapshotCacheForTests } = await import("@/lib/orbitguard/cache");
+    _clearMemorySnapshotCacheForTests();
+
+    const expiredId = "99999999-9999-9999-9999-999999999999";
+    await saveWindowTaskState({
+      mode: "live",
+      session,
+      target,
+      windowStartMs: T0,
+      durationSec: 1200,
+      taskId: expiredId,
+      status: "pending",
+      upstreamStatus: "PENDING",
+      submittedAt: Date.now() - 5000,
+    });
+
+    const submit = vi.fn<PredictApi["submit"]>();
+    const status = vi.fn<PredictApi["status"]>().mockResolvedValue({
+      state: "failed",
+      error: "Task expired or no longer available.",
+      errorKind: "unavailable",
+      taskUnavailable: true,
+    });
+
+    const updates: string[] = [];
+    const saved = await getWindowTaskState(session, target, T0, 1200);
+    const p1 = fetchLivePredictions(
+      session,
+      [target],
+      { submit, status },
+      () => {},
+      new AbortController().signal,
+      {
+        savedTasks: saved ? [saved] : [],
+        initialPollMs: 10,
+        onTaskUpdate: (u) => {
+          updates.push(`${u.status}:${u.taskId}`);
+          return saveWindowTaskState({ mode: "live", session, ...u });
+        },
+      },
+    );
+    await vi.runAllTimersAsync();
+    const out1 = await p1;
+
+    expect(submit).not.toHaveBeenCalled();
+    expect(status).toHaveBeenCalledTimes(1);
+    expect(updates).toContain("expired:null");
+    expect(out1.failedTargets[0]?.errorKind).toBe("unavailable");
+    expect(out1.tasks[0]?.taskId).toBeNull();
+
+    const refreshed = await getWindowTaskState(session, target, T0, 1200);
+    expect(refreshed?.status).toBe("expired");
+    expect(refreshed?.taskId).toBeNull();
+  });
+
+  it("persists a late-arriving submitted taskId when cancelled mid-flight without claiming completion", async () => {
+    const { fetchLivePredictions } = await import("@/lib/orbitguard/predict");
+    const controller = new AbortController();
+    const taskId = "late-submit-task-id-0001";
+    const updates: Array<{ status: string; taskId: string | null }> = [];
+    const progress: Progress[] = [];
+
+    const submit = vi.fn<PredictApi["submit"]>().mockImplementation(async () => {
+      controller.abort();
+      return { ok: true, taskId };
+    });
+    const status = vi.fn<PredictApi["status"]>();
+
+    const p = fetchLivePredictions(
+      session,
+      [target],
+      { submit, status },
+      (prog) => progress.push(prog),
+      controller.signal,
+      {
+        initialPollMs: 10,
+        onTaskUpdate: (u) => {
+          updates.push({ status: u.status, taskId: u.taskId });
+        },
+      },
+    );
+    await vi.runAllTimersAsync();
+    const out = await p;
+
+    expect(out.cancelled).toBe(true);
+    expect(out.completedTargetIds).toEqual([]);
+    expect(status).not.toHaveBeenCalled();
+    expect(updates).toContainEqual({ status: "pending", taskId });
+    expect(progress.at(-1)?.label).toBe("Cancelled");
+  });
+
+  it("never reverts a late-arriving completed window to pending during cancellation", async () => {
+    const { fetchLivePredictions } = await import("@/lib/orbitguard/predict");
+    const controller = new AbortController();
+    const taskId = "late-complete-task-id-0001";
+    const updates: Array<{ status: string; taskId: string | null }> = [];
+
+    const submit = vi.fn<PredictApi["submit"]>().mockResolvedValue({ ok: true, taskId });
+    const status = vi.fn<PredictApi["status"]>().mockImplementation(async () => {
+      controller.abort();
+      return { state: "success", passes: [pass], totalSatellites: 1, sampleCount: 9, retrievedAt: Date.now() };
+    });
+
+    const p = fetchLivePredictions(
+      session,
+      [target],
+      { submit, status },
+      () => {},
+      controller.signal,
+      {
+        initialPollMs: 10,
+        onTaskUpdate: (u) => {
+          updates.push({ status: u.status, taskId: u.taskId });
+        },
+      },
+    );
+    await vi.runAllTimersAsync();
+    const out = await p;
+
+    expect(out.cancelled).toBe(true);
+    expect(out.completedTargetIds).toEqual([]);
+    expect(updates.at(-1)).toEqual({ status: "completed", taskId });
   });
 });

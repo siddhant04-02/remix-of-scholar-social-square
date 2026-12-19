@@ -33,7 +33,7 @@ export const Route = createFileRoute("/methodology")({
 
 const PIPELINE_STEPS = [
   { num: "01", title: "Site & session", text: "Coordinates, elevation, timezone, UTC & Julian Date window." },
-  { num: "02", title: "SatChecker FOV", text: "Concurrent async tasks (max 4), illuminated_only=true, 30-min windows." },
+  { num: "02", title: "SatChecker FOV", text: "Fair round-robin async tasks (max 4 in flight), illuminated_only=true, 60-min windows." },
   { num: "03", title: "Pass grouping", text: "1 Hz samples filtered to FOV radius and grouped (>30s gap splits)." },
   { num: "04", title: "Snapshot cache", text: "Exact-parameter IndexedDB snapshot with 30-min freshness window." },
   { num: "05", title: "Visibility check", text: "Memoised Astronomy Engine J2000 → EQD altitude across full block." },
@@ -63,7 +63,7 @@ const LIMITATIONS = [
   },
   {
     title: "Upstream availability & latency",
-    text: "Live Prediction depends on IAU CPS SatChecker, CelesTrak and Space-Track availability. Multi-hour sessions may hit the 150-second shared deadline.",
+    text: "Live Prediction depends on IAU CPS SatChecker, CelesTrak and Space-Track availability. Multi-hour sessions may hit the 300-second (5-minute) shared deadline.",
   },
 ];
 
@@ -166,12 +166,12 @@ function Methodology() {
         >
           <ul className="space-y-3 text-xs leading-relaxed text-muted-foreground">
             <li className="rounded-lg border border-border/80 bg-surface/60 p-3">
-              <p className="font-semibold text-foreground">Any available source (default)</p>
-              <p className="mt-0.5">Allows SatChecker to select the best available catalogue provider for the requested epoch and target.</p>
+              <p className="font-semibold text-foreground">CelesTrak (default)</p>
+              <p className="mt-0.5">Public orbital element sets (OMM/TLE) queried directly by SatChecker by default.</p>
             </li>
             <li className="rounded-lg border border-border/80 bg-surface/60 p-3">
-              <p className="font-semibold text-foreground">CelesTrak</p>
-              <p className="mt-0.5">Public orbital element sets (OMM/TLE) used directly when selected or via fallback.</p>
+              <p className="font-semibold text-foreground">Any available source</p>
+              <p className="mt-0.5">Allows SatChecker to select the best available catalogue provider for the requested epoch and target.</p>
             </li>
             <li className="rounded-lg border border-border/80 bg-surface/60 p-3">
               <p className="font-semibold text-foreground">Space-Track</p>
@@ -197,9 +197,12 @@ function Methodology() {
               <span className="font-mono text-foreground">group_by=satellite</span>.
             </p>
             <p>
-              Long sessions are split into 30-minute windows. Up to 4 requests are submitted and polled
-              concurrently with bounded backoff under a shared 150-second deadline. Every completed response
-              is validated for structural integrity—malformed payloads are rejected rather than converted
+              Long sessions are split into 60-minute windows by default (with full backwards
+              compatibility for existing 30-minute saved tasks, and automatic splitting into smaller
+              contiguous intervals if SatChecker reports too many results). Up to 4 requests are
+              submitted and polled fairly in round-robin order across targets with bounded adaptive
+              backoff under a shared 300-second (5-minute) deadline. Every completed response is
+              validated for structural integrity—malformed payloads are rejected rather than converted
               into zero crossings.
             </p>
             <p>
@@ -255,8 +258,9 @@ function Methodology() {
                 event whenever consecutive samples are separated by more than 30 seconds.
               </p>
               <p>
-                Adjacent 30-minute request windows are merged using the same 30-second gap threshold so a
-                pass straddling a window boundary is counted once rather than twice.
+                Adjacent request windows (60-minute default, or smaller split/legacy 30-minute
+                intervals) are merged using the same 30-second gap threshold so a pass straddling a
+                window boundary is counted once rather than twice.
               </p>
             </AccordionContent>
           </AccordionItem>
@@ -300,7 +304,26 @@ function Methodology() {
         </Accordion>
       </Panel>
 
-
+      {/* 8. Limitations and assumptions */}
+      <Panel
+        title="08. Limitations and assumptions"
+        description="Important scientific and operational constraints to keep in mind when reviewing any schedule."
+      >
+        <div className="grid gap-3 md:grid-cols-2">
+          {LIMITATIONS.map((item) => (
+            <div
+              key={item.title}
+              className="flex gap-3 rounded-lg border border-border/80 bg-surface/60 p-4"
+            >
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
+              <div>
+                <h3 className="text-xs font-semibold text-foreground">{item.title}</h3>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{item.text}</p>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Panel>
     </div>
   );
 }
