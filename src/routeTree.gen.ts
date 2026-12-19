@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as MethodologyRouteImport } from './routes/methodology'
+import { Route as PlanetsRouteImport } from './routes/planets'
 import { Route as PlannerRouteImport } from './routes/planner'
 import { Route as ResultsRouteImport } from './routes/results'
 
@@ -22,6 +23,11 @@ const IndexRoute = IndexRouteImport.update({
 const MethodologyRoute = MethodologyRouteImport.update({
   id: '/methodology',
   path: '/methodology',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const PlanetsRoute = PlanetsRouteImport.update({
+  id: '/planets',
+  path: '/planets',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PlannerRoute = PlannerRouteImport.update({
@@ -38,12 +44,14 @@ const ResultsRoute = ResultsRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/methodology': typeof MethodologyRoute
+  '/planets': typeof PlanetsRoute
   '/planner': typeof PlannerRoute
   '/results': typeof ResultsRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/methodology': typeof MethodologyRoute
+  '/planets': typeof PlanetsRoute
   '/planner': typeof PlannerRoute
   '/results': typeof ResultsRoute
 }
@@ -51,20 +59,22 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/methodology': typeof MethodologyRoute
+  '/planets': typeof PlanetsRoute
   '/planner': typeof PlannerRoute
   '/results': typeof ResultsRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/methodology' | '/planner' | '/results'
+  fullPaths: '/' | '/methodology' | '/planets' | '/planner' | '/results'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/methodology' | '/planner' | '/results'
-  id: '__root__' | '/' | '/methodology' | '/planner' | '/results'
+  to: '/' | '/methodology' | '/planets' | '/planner' | '/results'
+  id: '__root__' | '/' | '/methodology' | '/planets' | '/planner' | '/results'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   MethodologyRoute: typeof MethodologyRoute
+  PlanetsRoute: typeof PlanetsRoute
   PlannerRoute: typeof PlannerRoute
   ResultsRoute: typeof ResultsRoute
 }
@@ -83,6 +93,13 @@ declare module '@tanstack/react-router' {
       path: '/methodology'
       fullPath: '/methodology'
       preLoaderRoute: typeof MethodologyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/planets': {
+      id: '/planets'
+      path: '/planets'
+      fullPath: '/planets'
+      preLoaderRoute: typeof PlanetsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/planner': {
@@ -105,6 +122,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   MethodologyRoute: MethodologyRoute,
+  PlanetsRoute: PlanetsRoute,
   PlannerRoute: PlannerRoute,
   ResultsRoute: ResultsRoute,
 }

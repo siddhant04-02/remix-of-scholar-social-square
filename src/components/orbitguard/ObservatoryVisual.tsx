@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
-import heroObservatorySky from "@/assets/images/hero_observatory_sky_1797621466024.jpg";
-import nebulaPlateSubtle from "@/assets/images/nebula_plate_subtle_1797621466166.jpg";
+import heroObservatorySky from "@/assets/images/hero_observatory_sky_1797621466024.svg";
+import nebulaPlateSubtle from "@/assets/images/nebula_plate_subtle_1797621466166.svg";
 
 /**
  * Full-bleed photographic hero composition overlaying a restrained technical
@@ -15,6 +15,9 @@ export function ObservatoryHeroVisual({ children }: { children: ReactNode }) {
       <img
         src={heroObservatorySky}
         alt="Deep-space Milky Way rising above a high-altitude silhouetted observatory mountain ridge"
+        width={1600}
+        height={900}
+        fetchPriority="high"
         referrerPolicy="no-referrer"
         className="absolute inset-0 h-full w-full object-cover object-bottom select-none"
       />
@@ -183,6 +186,9 @@ export function SurveyPlateBackdrop({ className = "" }: { className?: string }) 
       <img
         src={nebulaPlateSubtle}
         alt=""
+        width={1200}
+        height={300}
+        fetchPriority="high"
         referrerPolicy="no-referrer"
         className="h-full w-full object-cover object-right-top opacity-45 select-none"
       />

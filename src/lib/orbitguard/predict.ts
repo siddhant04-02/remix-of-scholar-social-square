@@ -116,7 +116,7 @@ export class PredictionError extends Error {
   outcome?: LiveFetchOutcome;
   constructor(message: string, outcome?: LiveFetchOutcome) {
     super(message);
-    this.outcome = outcome;
+    if (outcome !== undefined) this.outcome = outcome;
   }
 }
 

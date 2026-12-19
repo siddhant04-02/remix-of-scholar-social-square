@@ -9,12 +9,13 @@ import {
   LayoutDashboard,
   LineChart,
   Loader2,
+  Orbit,
   Radio,
   XCircle,
 } from "lucide-react";
 import type { ReactNode } from "react";
 
-import deepSpaceBg from "@/assets/images/deep_space_bg_1797621464864.jpg";
+import deepSpaceBg from "@/assets/images/deep_space_bg_1797621464864.svg";
 import { formatTime } from "@/lib/orbitguard/time";
 import { checkSatChecker } from "@/lib/satchecker.functions";
 import { cn } from "@/lib/utils";
@@ -26,6 +27,7 @@ const NAV = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard },
   { to: "/planner", label: "Observation Planner", icon: CalendarClock },
   { to: "/results", label: "Plan Results", icon: LineChart },
+  { to: "/planets", label: "Planet Explorer", icon: Orbit },
   { to: "/methodology", label: "Data & Methodology", icon: BookOpen },
 ] as const;
 
@@ -33,6 +35,7 @@ const ROUTE_META: Record<string, { code: string; title: string }> = {
   "/": { code: "SYS / OVERVIEW", title: "Dashboard" },
   "/planner": { code: "SEQ / CONFIG", title: "Observation Planner" },
   "/results": { code: "ANA / OUTPUT", title: "Plan Results" },
+  "/planets": { code: "NAV / PLANETS", title: "Planet Explorer" },
   "/methodology": { code: "DOC / PIPELINE", title: "Data & Methodology" },
 };
 
@@ -181,6 +184,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         <img
           src={deepSpaceBg}
           alt=""
+          width={1600}
+          height={1000}
+          fetchPriority="high"
           referrerPolicy="no-referrer"
           className="animate-sky-drift h-full w-full object-cover opacity-65 select-none"
         />

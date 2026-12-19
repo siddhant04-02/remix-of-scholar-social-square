@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { ArrowRight, Download, Search, Telescope } from "lucide-react";
+import { ArrowLeft, ArrowRight, Download, Search, Telescope } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { DemoBadge } from "@/components/orbitguard/AppShell";
@@ -26,6 +26,7 @@ import {
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { downloadCsv, scheduleToCsv } from "@/lib/orbitguard/csv";
+import { isPlanetName } from "@/lib/orbitguard/planets";
 import { formatDateTime, formatTime, formatUtc, parseUtcString } from "@/lib/orbitguard/time";
 import type { PlanResult, Schedule } from "@/lib/orbitguard/types";
 
@@ -227,6 +228,7 @@ function Results() {
     );
   });
 
+  const isPlanetPlan = plan.targets.some((target) => isPlanetName(target.name));
   const originLabel =
     plan.mode === "demo"
       ? "DEMO DATA (synthetic sample passes)"
@@ -245,6 +247,13 @@ function Results() {
         subtitle={`${plan.session.date}, ${formatTime(plan.session.sessionStartMs, tz)}–${formatTime(plan.session.sessionEndMs, tz)} (${tz}) · ${formatDurationMin(sessionDurationMin)} · ${originLabel}${plan.apiVersion ? ` · SatChecker v${plan.apiVersion}` : ""}`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {isPlanetPlan && (
+              <Button variant="outline" size="sm" asChild>
+                <Link to="/planets">
+                  <ArrowLeft /> Change planet
+                </Link>
+              </Button>
+            )}
             {plan.isPartial && (
               <span className="inline-flex items-center rounded-md border border-warning/60 bg-warning/15 px-2.5 py-1 font-mono text-[11px] font-semibold text-warning">
                 PARTIAL PLAN

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900">
+  <defs>
+    <radialGradient id="sky" cx="72%" cy="25%" r="78%"><stop stop-color="#24435d"/><stop offset=".38" stop-color="#111b31"/><stop offset="1" stop-color="#05070d"/></radialGradient>
+    <linearGradient id="milk" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#8b79a8" stop-opacity="0"/><stop offset=".45" stop-color="#a6ddf7" stop-opacity=".15"/><stop offset=".7" stop-color="#d5c7b2" stop-opacity=".1"/><stop offset="1" stop-color="#70d5e8" stop-opacity="0"/></linearGradient>
+  </defs>
+  <rect width="1600" height="900" fill="url(#sky)"/>
+  <path d="M180 850 C490 630 630 420 900 270 S1260 90 1570-80" fill="none" stroke="url(#milk)" stroke-width="210"/>
+  <g fill="#e8edf4"><circle cx="110" cy="100" r="1"/><circle cx="220" cy="260" r="1.4"/><circle cx="330" cy="90" r=".8"/><circle cx="450" cy="310" r="1.1"/><circle cx="550" cy="150" r=".7"/><circle cx="670" cy="70" r="1.5"/><circle cx="780" cy="240" r=".9"/><circle cx="900" cy="110" r="1.2"/><circle cx="1020" cy="300" r=".8"/><circle cx="1130" cy="65" r="1.4"/><circle cx="1240" cy="215" r=".9"/><circle cx="1360" cy="120" r="1.6"/><circle cx="1490" cy="280" r=".8"/><circle cx="1540" cy="60" r="1.1"/><circle cx="140" cy="450" r=".8"/><circle cx="350" cy="520" r="1.2"/><circle cx="540" cy="420" r=".7"/><circle cx="730" cy="540" r="1.3"/><circle cx="960" cy="480" r=".9"/><circle cx="1190" cy="430" r="1.2"/><circle cx="1450" cy="510" r=".8"/></g>
+  <g fill="#a6ddf7"><circle cx="990" cy="170" r="2.2"/><circle cx="1290" cy="330" r="1.8"/><circle cx="600" cy="280" r="1.9"/></g>
+  <path d="M0 720 L150 665 260 700 390 610 510 690 650 625 790 705 930 635 1060 690 1200 580 1320 640 1450 560 1600 640 V900 H0Z" fill="#080d16"/>
+  <path d="M0 795 L210 730 370 780 560 710 760 790 960 720 1170 775 1380 700 1600 760 V900 H0Z" fill="#05070d"/>
+  <g transform="translate(1110 555)" fill="#070b12" stroke="#283545" stroke-width="3"><path d="M0 135 H190 V185 H0Z"/><path d="M25 135 A70 70 0 0 1 165 135Z"/><path d="M95 65 V135" stroke="#70d5e8" stroke-opacity=".45"/><path d="M90 68 L180 25 190 45 110 92Z" fill="#0b101a"/></g>
+</svg>
