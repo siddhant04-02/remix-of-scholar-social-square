@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { AlertTriangle, ArrowRight, ExternalLink } from "lucide-react";
+import { ArrowRight, ExternalLink } from "lucide-react";
 
 import { PageHeader, Panel } from "@/components/orbitguard/ui";
 import {
@@ -17,12 +17,12 @@ export const Route = createFileRoute("/methodology")({
       {
         name: "description",
         content:
-          "How OrbitGuard uses IAU CPS SatChecker predictions, target visibility and a greedy heuristic to schedule observations, and what its limits are.",
+          "How OrbitGuard uses IAU CPS SatChecker predictions, target visibility and a greedy heuristic to schedule observations.",
       },
       { property: "og:title", content: "Data & Methodology — OrbitGuard" },
       {
         property: "og:description",
-        content: "Data sources, workflow, scheduling method and prediction limitations of OrbitGuard.",
+        content: "Data sources, workflow and scheduling method of OrbitGuard.",
       },
       { property: "og:type", content: "article" },
       { name: "twitter:card", content: "summary_large_image" },
@@ -38,33 +38,6 @@ const PIPELINE_STEPS = [
   { num: "04", title: "Snapshot cache", text: "Exact-parameter IndexedDB snapshot with 30-min freshness window." },
   { num: "05", title: "Visibility check", text: "Memoised Astronomy Engine J2000 → EQD altitude across full block." },
   { num: "06", title: "Scheduling", text: "Baseline vs priority-ordered greedy heuristic with fair comparison." },
-];
-
-const LIMITATIONS = [
-  {
-    title: "Orbital-element freshness",
-    text: "Predictions rely on the orbital elements available at or before the observing time. Older epochs accumulate larger along-track position errors.",
-  },
-  {
-    title: "Illumination is not brightness",
-    text: "OrbitGuard requests illuminated satellites only, but illumination does not establish apparent magnitude or whether a crossing leaves a visible streak.",
-  },
-  {
-    title: "Crossings are not confirmed contamination",
-    text: "Predicted FOV passages represent geometric modeling, not actual sensor saturation or ruined science frames.",
-  },
-  {
-    title: "Priority-ordered greedy heuristic",
-    text: "The scheduler orders targets Critical > High > Flexible and picks the lowest-crossing slot per target. It does not search every permutation for a global optimum.",
-  },
-  {
-    title: "Circular FOV approximation",
-    text: "This prototype models a circular radius around J2000 target coordinates rather than a rotated rectangular CCD footprint or slit spectrograph.",
-  },
-  {
-    title: "Upstream availability & latency",
-    text: "Live Prediction depends on IAU CPS SatChecker, CelesTrak and Space-Track availability. Multi-hour sessions may hit the 300-second (5-minute) shared deadline.",
-  },
 ];
 
 function ArchitectureDiagram() {
@@ -131,7 +104,7 @@ function Methodology() {
     <div className="space-y-6">
       <PageHeader
         title="Data & Methodology"
-        subtitle="Scientific documentation of OrbitGuard's satellite prediction pipeline, astronomical visibility model, scheduling algorithm and known limitations."
+        subtitle="Scientific documentation of OrbitGuard's satellite prediction pipeline, astronomical visibility model and scheduling algorithm."
         actions={
           <Button asChild size="sm">
             <Link to="/planner">
@@ -302,27 +275,6 @@ function Methodology() {
             </AccordionContent>
           </AccordionItem>
         </Accordion>
-      </Panel>
-
-      {/* 8. Limitations and assumptions */}
-      <Panel
-        title="08. Limitations and assumptions"
-        description="Important scientific and operational constraints to keep in mind when reviewing any schedule."
-      >
-        <div className="grid gap-3 md:grid-cols-2">
-          {LIMITATIONS.map((item) => (
-            <div
-              key={item.title}
-              className="flex gap-3 rounded-lg border border-border/80 bg-surface/60 p-4"
-            >
-              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
-              <div>
-                <h3 className="text-xs font-semibold text-foreground">{item.title}</h3>
-                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{item.text}</p>
-              </div>
-            </div>
-          ))}
-        </div>
       </Panel>
     </div>
   );
