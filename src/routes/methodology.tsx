@@ -300,26 +300,7 @@ function Methodology() {
         </Accordion>
       </Panel>
 
-      {/* 8. Limitations and assumptions */}
-      <Panel
-        title="08. Limitations and assumptions"
-        description="Important scientific and operational constraints to keep in mind when reviewing any schedule."
-      >
-        <div className="grid gap-3 md:grid-cols-2">
-          {LIMITATIONS.map((item) => (
-            <div
-              key={item.title}
-              className="flex gap-3 rounded-lg border border-border/80 bg-surface/60 p-4"
-            >
-              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
-              <div>
-                <h3 className="text-xs font-semibold text-foreground">{item.title}</h3>
-                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{item.text}</p>
-              </div>
-            </div>
-          ))}
-        </div>
-      </Panel>
+
     </div>
   );
 }
