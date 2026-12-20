@@ -16,7 +16,7 @@ export interface GenerateButtonState {
 
 /**
  * Computes whether Generate Night Plan is enabled and the exact factual explanation
- * shown beneath it when disabled.
+ * shown beneath it before generation. Missing snapshots are retrieved on click.
  */
 export function getGenerateButtonState(args: {
   mode: Mode;
@@ -29,7 +29,7 @@ export function getGenerateButtonState(args: {
   storageIssue: CacheHealthState | null;
 }): GenerateButtonState {
   const hasCompleteSnapshot = Boolean(args.snapshotSummary?.complete);
-  const disabled = args.running || !args.hydrated || (args.mode === "live" && !hasCompleteSnapshot);
+  const disabled = args.running || !args.hydrated;
 
   if (args.mode !== "live" || !args.hydrated || args.running || hasCompleteSnapshot) {
     return { disabled, reason: null, isError: false };
@@ -37,21 +37,21 @@ export function getGenerateButtonState(args: {
 
   if (args.storageIssue?.upgradeBlocked || args.snapshotSummary?.upgradeBlocked) {
     return {
-      disabled: true,
+      disabled,
       reason: "Browser storage upgrade is blocked — close other open OrbitGuard tabs and refresh.",
       isError: true,
     };
   }
   if (args.storageIssue?.errorCode === "transaction" || args.storageIssue?.errorCode === "blocked") {
     return {
-      disabled: true,
+      disabled,
       reason: args.storageIssue.error ?? "Snapshot could not be saved to browser storage.",
       isError: true,
     };
   }
   if (!args.hasValidSession || args.targetCount === 0) {
     return {
-      disabled: true,
+      disabled,
       reason: "Complete observatory, session, and target inputs first.",
       isError: false,
     };
@@ -59,7 +59,7 @@ export function getGenerateButtonState(args: {
   if (args.taskSummary && args.taskSummary.failedWindows > 0) {
     const n = args.taskSummary.failedWindows;
     return {
-      disabled: true,
+      disabled,
       reason: `${n} window${n === 1 ? "" : "s"} failed or expired — retry to complete the snapshot.`,
       isError: false,
     };
@@ -67,14 +67,14 @@ export function getGenerateButtonState(args: {
   if (args.taskSummary && args.taskSummary.pendingTasks.length > 0) {
     const n = args.taskSummary.pendingTasks.length;
     return {
-      disabled: true,
+      disabled,
       reason: `${n} window${n === 1 ? "" : "s"} still pending (${args.taskSummary.completedWindows}/${args.taskSummary.totalExpectedWindows} completed) — resume to finish.`,
       isError: false,
     };
   }
   if (args.taskSummary && args.taskSummary.completedWindows > 0) {
     return {
-      disabled: true,
+      disabled,
       reason: `${args.taskSummary.completedWindows}/${args.taskSummary.totalExpectedWindows} windows saved — refresh remaining windows to complete the snapshot.`,
       isError: false,
     };
@@ -85,14 +85,14 @@ export function getGenerateButtonState(args: {
     !args.snapshotSummary.complete
   ) {
     return {
-      disabled: true,
+      disabled,
       reason: `${args.snapshotSummary.matchedTargets}/${args.snapshotSummary.totalTargets} targets complete — refresh remaining targets.`,
       isError: false,
     };
   }
   return {
-    disabled: true,
-    reason: "No complete snapshot cached for these settings — click Refresh Satellite Data.",
+    disabled,
+    reason: "No complete snapshot cached — Generate Night Plan will retrieve genuine satellite data first.",
     isError: false,
   };
 }

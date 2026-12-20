@@ -514,7 +514,7 @@ describe("window-to-snapshot reconciliation", () => {
     expect(reconciled.assembledTargetIds).toEqual([]);
   });
 
-  it("9. enables Generate Night Plan ONLY when all required snapshots are complete and explains every disabled state", async () => {
+  it("9. allows Generate Night Plan to retrieve missing snapshots and explains prerequisites", async () => {
     const emptySnap = await getSessionSnapshots(session, [target], T0);
     const emptyTasks = await getSessionTaskStates(session, [target], T0);
 
@@ -529,8 +529,8 @@ describe("window-to-snapshot reconciliation", () => {
       taskSummary: emptyTasks,
       storageIssue: null,
     });
-    expect(sNone.disabled).toBe(true);
-    expect(sNone.reason).toMatch(/Refresh Satellite Data/);
+    expect(sNone.disabled).toBe(false);
+    expect(sNone.reason).toMatch(/Generate Night Plan will retrieve genuine satellite data/);
 
     // Pending windows
     const sPending = getGenerateButtonState({
@@ -543,7 +543,7 @@ describe("window-to-snapshot reconciliation", () => {
       taskSummary: { ...emptyTasks, completedWindows: 2, pendingTasks: [{ key: "k" } as never], totalExpectedWindows: 4 },
       storageIssue: null,
     });
-    expect(sPending.disabled).toBe(true);
+    expect(sPending.disabled).toBe(false);
     expect(sPending.reason).toMatch(/1 window still pending \(2\/4 completed\)/);
 
     // Failed windows
@@ -557,7 +557,7 @@ describe("window-to-snapshot reconciliation", () => {
       taskSummary: { ...emptyTasks, failedWindows: 1, totalExpectedWindows: 4 },
       storageIssue: null,
     });
-    expect(sFailed.disabled).toBe(true);
+    expect(sFailed.disabled).toBe(false);
     expect(sFailed.reason).toMatch(/1 window failed or expired/);
 
     // Blocked DB upgrade
@@ -571,7 +571,7 @@ describe("window-to-snapshot reconciliation", () => {
       taskSummary: emptyTasks,
       storageIssue: { errorCode: "blocked", error: "blocked", upgradeBlocked: true },
     });
-    expect(sBlocked.disabled).toBe(true);
+    expect(sBlocked.disabled).toBe(false);
     expect(sBlocked.isError).toBe(true);
     expect(sBlocked.reason).toMatch(/close other open OrbitGuard tabs/i);
 
@@ -586,7 +586,7 @@ describe("window-to-snapshot reconciliation", () => {
       taskSummary: emptyTasks,
       storageIssue: { errorCode: "transaction", error: "Quota exceeded", upgradeBlocked: false },
     });
-    expect(sTxErr.disabled).toBe(true);
+    expect(sTxErr.disabled).toBe(false);
     expect(sTxErr.isError).toBe(true);
     expect(sTxErr.reason).toBe("Quota exceeded");
 
@@ -603,6 +603,14 @@ describe("window-to-snapshot reconciliation", () => {
     });
     expect(sReady.disabled).toBe(false);
     expect(sReady.reason).toBeNull();
+    for (const mode of ["live", "demo"] as const) {
+      const args = { mode, hydrated: true, running: false, hasValidSession: false,
+        targetCount: 0, snapshotSummary: null, taskSummary: null, storageIssue: null };
+      expect(getGenerateButtonState(args).disabled).toBe(false);
+      expect(getGenerateButtonState({ ...args, running: true }).disabled).toBe(true);
+      expect(getGenerateButtonState({ ...args, hydrated: false }).disabled).toBe(true);
+    }
+
   });
 
   it("10. classifies success, partial-success, memory-only, and write-failure notifications accurately", async () => {

@@ -332,14 +332,14 @@ function Planner() {
   };
 
   /** Refreshes real satellite predictions from IAU CPS SatChecker, skipping fresh complete snapshots unless force=true, resuming saved pending tasks, and validating persistent writes. */
-  const refreshSatelliteData = async (onlyTargetIds?: string[], options?: { force?: boolean }) => {
+  const refreshSatelliteData = async (onlyTargetIds?: string[], options?: { force?: boolean }): Promise<boolean> => {
     const session = validateSession();
-    if (!session) return;
+    if (!session) return false;
     const force = Boolean(options?.force);
     const requestedTargets = onlyTargetIds
       ? inputs.targets.filter((t) => onlyTargetIds.includes(t.id))
       : inputs.targets;
-    if (requestedTargets.length === 0) return;
+    if (requestedTargets.length === 0) return false;
 
     const runId = ++runIdRef.current;
     const isCurrentRun = () => runIdRef.current === runId;
@@ -356,7 +356,7 @@ function Planner() {
     try {
       const preReconciled = await reconcileSessionSnapshots(session, inputs.targets);
       if (!isCurrentRun() || controller.signal.aborted) {
-        return;
+        return false;
       }
 
       const { targetsToFetch } = selectTargetsForRefresh(
@@ -373,7 +373,7 @@ function Planner() {
         toast.info(
           "All targets already have fresh cached snapshots. Use Force Refresh to re-fetch.",
         );
-        return;
+        return true;
       }
 
       const snapshotWriteFailures: Array<{ targetName: string; result: StorageWriteResult }> = [];
@@ -443,7 +443,7 @@ function Planner() {
       }
 
       const reconciled = await reconcileSessionSnapshots(session, inputs.targets);
-      if (!isCurrentRun()) return;
+      if (!isCurrentRun()) return false;
 
       // Never apply an old configuration's summary if the user edited inputs mid-refresh.
       if (!configStillMatches()) {
@@ -451,7 +451,7 @@ function Planner() {
         toast.info(
           "Settings changed during retrieval — finished windows were saved for the previous configuration.",
         );
-        return;
+        return false;
       }
 
       // Advance snapshotCheckIdRef so any older in-flight checkSnapshot() cannot overwrite this result.
@@ -477,7 +477,7 @@ function Planner() {
         });
         setRunError(notification.message);
         toast.error(notification.message);
-        return;
+        return false;
       }
 
       if (reconciled.storageHealth.errorCode !== null) {
@@ -495,7 +495,7 @@ function Planner() {
 
       if (notification.kind === "cancelled_complete" || notification.kind === "cancelled") {
         toast.info(notification.message);
-        return;
+        return notification.kind === "cancelled_complete";
       }
 
       if (notification.kind === "partial_failure") {
@@ -504,23 +504,25 @@ function Planner() {
         if (notification.toastMessage) {
           toast.warning(notification.toastMessage);
         }
-        return;
+        return false;
       }
 
       if (notification.kind === "incomplete" || notification.kind === "memory_only") {
         if (notification.kind === "incomplete") setRunError(notification.message);
         toast.warning(notification.message);
-        return;
+        return notification.kind === "memory_only";
       }
 
       toast.success(notification.message);
+      return true;
     } catch {
-      if (!isCurrentRun()) return;
+      if (!isCurrentRun()) return false;
       if (controller.signal.aborted) {
         toast.info("Satellite data refresh cancelled");
       } else {
         setRunError("Something went wrong while retrieving satellite predictions. Please try again.");
       }
+      return false;
     } finally {
       if (isCurrentRun()) {
         setRunning(false);
@@ -530,15 +532,20 @@ function Planner() {
     }
   };
 
-  /** Runs local astronomy and scheduling calculations from an exact-match real snapshot (or Demo Mode). */
+  /** Retrieves missing genuine predictions, then runs the unchanged astronomy and scheduler. */
   const generateNightPlan = async (allowPartial = false) => {
+    if (running || !hydrated) return;
     const session = validateSession();
-    if (!session) return;
+    if (!session) {
+      setRunError("Please complete the highlighted observatory, session and target fields before generating a plan.");
+      return;
+    }
     const targets = inputs.targets;
-
-    if (mode === "demo") {
-      setRunning(true);
-      try {
+    const startedConfigKey = currentConfigKeyRef.current;
+    setRunning(true);
+    setProgress(null);
+    try {
+      if (mode === "demo") {
         const passes: Record<string, SatPass[]> = {};
         for (const t of targets) passes[t.id] = generateDemoPasses(t, session);
         const plan = assemblePlan(session, targets, passes, "demo", Date.now(), {
@@ -548,52 +555,50 @@ function Planner() {
         setPlan(plan);
         toast.success("Demo plan ready");
         await navigate({ to: "/results" });
-      } finally {
-        setRunning(false);
+        return;
       }
-      return;
-    }
 
-    const reconciled = await reconcileSessionSnapshots(session, targets);
-    snapshotCheckIdRef.current++;
-    setSnapshotSummary(reconciled.snapshotSummary);
-    setTaskSummary(reconciled.taskSummary);
-    if (reconciled.writeFailures.length > 0) {
-      const first = reconciled.writeFailures[0]!;
-      const msg =
-        first.errorCode === "blocked"
+      let reconciled = await reconcileSessionSnapshots(session, targets);
+      if (!allowPartial && !reconciled.snapshotSummary.complete) {
+        const refreshed = await refreshSatelliteData();
+        if (!refreshed) return;
+        setRunning(true);
+        if (currentConfigKeyRef.current !== startedConfigKey) {
+          setRunError("Settings changed during retrieval. Generate again to use the current settings.");
+          return;
+        }
+        reconciled = await reconcileSessionSnapshots(session, targets);
+      }
+      snapshotCheckIdRef.current++;
+      setSnapshotSummary(reconciled.snapshotSummary);
+      setTaskSummary(reconciled.taskSummary);
+      if (reconciled.writeFailures.length > 0) {
+        const first = reconciled.writeFailures[0]!;
+        const msg = first.errorCode === "blocked"
           ? "Browser storage upgrade is blocked by another open OrbitGuard tab. Close other OrbitGuard tabs and retry."
           : first.error;
-      setStorageIssue({
-        errorCode: first.errorCode ?? "transaction",
-        error: msg,
-        upgradeBlocked: first.errorCode === "blocked",
-      });
-      setRunError(msg);
-      return;
-    }
-    const summary = reconciled.snapshotSummary;
-    if (summary.matchedTargets === 0) {
-      setRunError(
-        "No valid exact-match SatChecker snapshot is cached for these settings. Click Refresh Satellite Data first.",
-      );
-      return;
-    }
-    if (!summary.complete && !allowPartial) {
-      setRunError(
-        `Only ${summary.matchedTargets} of ${targets.length} targets have a fresh SatChecker snapshot. Refresh the missing targets, or explicitly generate a partial plan below.`,
-      );
-      return;
-    }
-
-    setRunning(true);
-    try {
+        setStorageIssue({
+          errorCode: first.errorCode ?? "transaction",
+          error: msg,
+          upgradeBlocked: first.errorCode === "blocked",
+        });
+        setRunError(msg);
+        toast.error(msg);
+        return;
+      }
+      const summary = reconciled.snapshotSummary;
+      if (summary.matchedTargets === 0 || (!summary.complete && !allowPartial)) {
+        const msg = `Only ${summary.matchedTargets} of ${targets.length} targets have a fresh SatChecker snapshot. Refresh the missing targets, or explicitly generate a partial plan below.`;
+        setRunError(msg);
+        toast.error(msg);
+        return;
+      }
       const includedTargets = allowPartial
         ? targets.filter((t) => summary.passesByTarget[t.id] !== undefined)
         : targets;
       const plan = assemblePlan(
         session,
-        allowPartial ? includedTargets : targets,
+        includedTargets,
         summary.passesByTarget,
         "live",
         summary.newestRetrievedAt ?? Date.now(),
@@ -606,12 +611,15 @@ function Planner() {
         },
       );
       setPlan(plan);
-      toast.success(
-        plan.isPartial
-          ? "Partial observation plan ready (not complete)"
-          : "Observation plan generated from SatChecker snapshot",
-      );
+      toast.success(plan.isPartial
+        ? "Partial observation plan ready (not complete)"
+        : "Observation plan generated from SatChecker snapshot");
       await navigate({ to: "/results" });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Unexpected calculation or storage error.";
+      const msg = `Could not generate the night plan: ${detail} No replacement schedule was created. Please retry.`;
+      setRunError(msg);
+      toast.error(msg);
     } finally {
       setRunning(false);
     }
@@ -1218,12 +1226,15 @@ function Planner() {
                 variant={mode === "demo" || hasCompleteSnapshot ? "default" : "outline"}
                 onClick={() => void generateNightPlan(false)}
                 disabled={generateBtnState.disabled}
+                aria-describedby="generate-plan-hint"
+                aria-busy={running}
               >
                 {running && !progress ? <Loader2 className="animate-spin" /> : <Sparkles />}
-                {mode === "demo" ? "Generate Demo Plan" : "Generate Night Plan"}
+                {running && !progress ? "Generating plan…" : mode === "demo" ? "Generate Demo Plan" : "Generate Night Plan"}
               </Button>
               {generateBtnState.reason && (
                 <p
+                  id="generate-plan-hint"
                   className={cn(
                     "text-[11px] leading-relaxed",
                     generateBtnState.isError ? "text-destructive" : "text-muted-foreground",
@@ -1233,6 +1244,12 @@ function Planner() {
                 </p>
               )}
             </div>
+
+            {running && !progress && (
+              <p role="status" aria-live="polite" className="mt-3 text-xs text-muted-foreground">
+                Checking predictions and preparing your night plan…
+              </p>
+            )}
 
             {/* Transparent Plan Generation Progress Monitor */}
             {running && progress && (
@@ -1335,7 +1352,7 @@ function Planner() {
             {runError && (
               <Alert variant="destructive" className="mt-4">
                 <AlertCircle className="size-4" />
-                <AlertTitle>Live predictions incomplete</AlertTitle>
+                <AlertTitle>Unable to complete night plan</AlertTitle>
                 <AlertDescription>
                   <p className="break-words text-xs">{runError}</p>
                   {partialOutcome && partialOutcome.failedTargets.length > 0 && (
