@@ -70,16 +70,35 @@ export function OrbitGuardProvider({ children }: { children: ReactNode }) {
   const [plan, setPlanState] = useState<PlanResult | null>(null);
   const [mode, setModeState] = useState<Mode>("live");
 
+ 
   useEffect(() => {
-    const saved = read<Partial<PlannerInputs>>(KEYS.inputs);
-    const merged = { ...DEFAULT_INPUTS, ...(saved ?? {}) };
-    if (!merged.date) merged.date = todayInZone(merged.timezone);
-    setInputsState(merged);
-    const savedPlan = read<PlanResult>(KEYS.plan);
-    if (savedPlan && savedPlan.session && savedPlan.optimized) setPlanState(savedPlan);
-    if (read<Mode>(KEYS.mode) === "demo") setModeState("demo");
-    setHydrated(true);
+    try {
+      const saved = read<Partial<PlannerInputs>>(KEYS.inputs);
+      const merged = { ...DEFAULT_INPUTS, ...(saved ?? {}) };
+
+      if (!merged.date) {
+        try {
+          merged.date = todayInZone(merged.timezone);
+        } catch {
+          merged.date = todayInZone(DEFAULT_INPUTS.timezone);
+        }
+      }
+
+      setInputsState(merged);
+
+      const savedPlan = read<PlanResult>(KEYS.plan);
+      if (savedPlan && savedPlan.session && savedPlan.optimized) {
+        setPlanState(savedPlan);
+      }
+
+      if (read<Mode>(KEYS.mode) === "demo") {
+        setModeState("demo");
+      }
+    } finally {
+      setHydrated(true);
+    }
   }, []);
+
 
   const setInputs = useCallback((patch: Partial<PlannerInputs>) => {
     setInputsState((prev) => {
